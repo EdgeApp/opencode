@@ -11,11 +11,11 @@ use opencode_ui::style::UI;
 use rune::{Align, Color, El, KeyPlatform, Spring, TextStyle, Transition, Tx, col, el, icon, row, text};
 
 use super::actions::ops as preset_ops;
-use super::state::{Row, SpeedEvent, SpeedMenu, active_row_in, current_model, current_preset};
-use super::{BOLT, CLOCK, Offer, Speed, bolts_of, maker_of, speed_name};
-use crate::{Kind, PickerHost, menu};
+use super::state::{Row, SpeedEvent, SpeedMenu, active_row_in, current_model, current_preset, integration_of};
+use super::{BOLT, CLOCK, Offer, Speed, bolts_of, maker_of, provider_display_name, speed_name};
+use crate::{Kind, PickerHost, Pickers, menu};
 
-const MENU_W: f32 = 415.0;
+const MENU_W: f32 = 480.0;
 const LIST_MAX_H: f32 = 358.0;
 
 const BUTTON: TextStyle = UI.lh(20.0);
@@ -90,9 +90,8 @@ fn speed_mark(p: &Pal, speed: &str, offered: &[Speed]) -> El {
         .child(speed_icon(p, bolts_of(speed, offered)))
 }
 
-// Match the serving provider, since the same Claude model can also come from Console or Go.
-fn trigger_account(model: &Model) -> Option<&'static str> {
-    (model.provider() == "claude-agent").then_some("Claude Agent")
+fn provider_name<'a>(pk: &Pickers, model: &'a Model) -> &'a str {
+    provider_display_name(&model.group, integration_of(pk, model))
 }
 
 /// Composer trigger for the model preset menu (`ModelPresetControl`).
@@ -106,8 +105,7 @@ pub fn trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
     let show_go = crate::go_badge::is_go(item.map_or(sel.provider.as_str(), Model::provider));
     let variant = cur.as_ref().and_then(|c| c.variant.as_deref());
     let speed = item.zip(cur.as_ref().and_then(|c| c.speed.as_deref()));
-    let account = item.and_then(trigger_account);
-    let has_trailing = variant.is_some() || speed.is_some() || (chevron && account.is_some());
+    let has_trailing = variant.is_some() || speed.is_some();
     let mut current = name.trim().to_owned();
     let mut words = row().key("preset-trigger-words").shrink().min_w(0.0).gap(6.0).center_y();
     let name_el = text(name).key("model-name").font(BUTTON).color(p.text).shrink().truncate_fade();
@@ -134,12 +132,24 @@ pub fn trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
         crate::view::push_label_part(&mut current, &speed_name(Some(sp)));
         words = words.child(speed_mark(p, sp, &offered));
     }
-    // Fold the account with the chevron before the model name has to truncate.
-    if chevron && let Some(account) = account {
-        crate::view::push_label_part(&mut current, account);
-        words = words
-            .child(text("·").key("preset-account-dot").font(BUTTON).color(p.faint))
-            .child(text(account).key("preset-account").font(BUTTON).color(p.faint).shrink().truncate_fade());
+    if let Some(model) = item {
+        let provider = provider_name(pk, model);
+        crate::view::push_label_part(&mut current, provider);
+        // Go already has a visible nameplate, but it is hidden from assistive technology.
+        if !show_go {
+            words = words
+                .child(text("·").key("preset-account-dot").font(BUTTON).color(p.faint))
+                .child(
+                    text(provider.to_owned())
+                        .key("preset-account")
+                        .font(BUTTON)
+                        .color(p.faint)
+                        .shrink()
+                        .truncate_fade()
+                        .help_when_truncated(provider)
+                        .help_above(),
+                );
+        }
     }
     let button = crate::chrome::ghost_with(p, Kind::Model.key(), words, chevron, open);
     let mut button = crate::view::apply_trigger_label(button, Kind::Model.choose_label(), &current)
@@ -181,7 +191,6 @@ pub fn trigger_label_w<S: PickerHost>(s: &S, measure: impl Fn(&str) -> f32) -> [
     let show_go = crate::go_badge::is_go(item.map_or(sel.provider.as_str(), Model::provider));
     let variant = cur.as_ref().and_then(|c| c.variant.as_deref());
     let speed = item.zip(cur.as_ref().and_then(|c| c.speed.as_deref()));
-    let account = item.and_then(trigger_account);
     let mut w = measure(&name);
     if let Some(variant) = variant {
         w += 6.0 + measure(&effort_label(variant));
@@ -192,11 +201,14 @@ pub fn trigger_label_w<S: PickerHost>(s: &S, measure: impl Fn(&str) -> f32) -> [
             w += BOLT_OFFSET;
         }
     }
-    let has_trailing_chev = variant.is_some() || speed.is_some() || account.is_some();
-    let go_no = if show_go { crate::go_badge::room(false) } else { 0.0 };
-    let go_chev = if show_go { crate::go_badge::room(!has_trailing_chev) } else { 0.0 };
-    let full = account.map_or(w, |account| w + 6.0 + measure("·") + 6.0 + measure(account));
-    [w + go_no, full + go_chev]
+    if show_go {
+        let trailing = variant.is_some() || speed.is_some();
+        return [w + crate::go_badge::room(false), w + crate::go_badge::room(!trailing)];
+    }
+    if let Some(model) = item {
+        w += 6.0 + measure("·") + 6.0 + measure(provider_name(pk, model));
+    }
+    [w, w]
 }
 
 mod layer_ops {

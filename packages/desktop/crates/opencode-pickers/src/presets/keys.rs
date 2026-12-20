@@ -237,7 +237,6 @@ fn handle_ops(s: &mut dyn ops::PresetOps, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 Entry::Row {
                     row,
                     number: Some(n),
-                    ..
                 } if n == num => Some(row.preset),
                 _ => None,
             });

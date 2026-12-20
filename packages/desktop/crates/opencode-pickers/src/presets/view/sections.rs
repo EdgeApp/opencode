@@ -38,7 +38,6 @@ fn favorite(entry: &Entry<'_>) -> Option<usize> {
 struct RowRenderArgs<'a> {
     row: &'a Row<'a>,
     number: Option<usize>,
-    host: Option<&'a str>,
     is_active: bool,
     is_cur: bool,
     highlight_q: &'a str,
@@ -119,11 +118,7 @@ fn list_section_inner(
         };
         for (idx, entry) in entry_list.iter().enumerate() {
             match entry {
-                Entry::Row {
-                    row: r,
-                    number,
-                    host,
-                } => {
+                Entry::Row { row: r, number } => {
                     let is_active = active.is_some_and(|a| a.id == r.id);
                     let is_cur = same_preset(Some(&r.preset), current);
                     let drag = if query.is_empty()
@@ -151,7 +146,6 @@ fn list_section_inner(
                         body = body.child(render_row(RowRenderArgs {
                             row: r,
                             number: *number,
-                            host: host.as_deref(),
                             is_active,
                             is_cur,
                             highlight_q,
@@ -335,7 +329,6 @@ pub(super) fn list_section<S: PickerHost>(
                 pk,
                 a.row,
                 a.number.filter(|_| numbers),
-                a.host,
                 a.is_active,
                 a.is_cur,
                 a.highlight_q,

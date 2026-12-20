@@ -6,10 +6,9 @@ use std::collections::HashSet;
 use super::actions::ops;
 use super::state::{
     Entry, Row, RowKind, ValidPreset, by_provider, catalog_offers_speeds, catalog_row_with_prefix,
-    group_rows, integration_of, listed_models, model_account_name, model_account_str, model_row,
-    number_rows,
+    group_rows, listed_models, model_row, number_rows,
 };
-use super::{Preset, provider_display_name, same_preset};
+use super::{Preset, same_preset};
 use crate::{PickerHost, Pickers};
 
 /// What starts the id of a row in the account groups. A favorite or a recent model has a row
@@ -88,32 +87,16 @@ pub(super) fn entries<'a>(
         recent.push(row);
     }
 
-    // Favorites and Recent carry no account headings, so two rows there that share a model's name
-    // say what tells them apart: who is paid, or who serves it when that is the same.
-    let top: Vec<&Row<'a>> = favorites.iter().chain(&recent).collect();
-    let apart = |row: &Row<'a>| -> Option<String> {
-        let twin = top.iter().find(|other| other.id != row.id && other.model.name == row.model.name)?;
-        Some(if model_account_str(pk, twin.model) != model_account_str(pk, row.model) {
-            model_account_name(pk, row.model)
-        } else {
-            provider_display_name(&row.model.group, integration_of(pk, row.model))
-        })
-    };
-    let hosts: Vec<Option<String>> = top.iter().map(|row| apart(row)).collect();
-    let (favorite_hosts, recent_hosts) = hosts.split_at(favorites.len());
-
     let mut out: Vec<Entry<'a>> = Vec::new();
-    let mut section = |label: &str, rows: Vec<Row<'a>>, hosts: &[Option<String>]| {
+    let mut section = |label: &str, rows: Vec<Row<'a>>| {
         if rows.is_empty() {
             return;
         }
         out.push(Entry::Heading { label: label.to_owned() });
-        for (row, host) in rows.into_iter().zip(hosts) {
-            out.push(Entry::Row { row, number: None, host: host.clone() });
-        }
+        out.extend(rows.into_iter().map(|row| Entry::Row { row, number: None }));
     };
-    section(opencode_i18n::t!("model.presets.view.presets"), favorites, favorite_hosts);
-    section(opencode_i18n::t!("dialog.model.recent"), recent, recent_hosts);
+    section(opencode_i18n::t!("model.presets.view.presets"), favorites);
+    section(opencode_i18n::t!("dialog.model.recent"), recent);
 
     if catalog_offers_speeds(pk) && !pk.presets_store.speeds_noted() {
         out.push(Entry::Moved);

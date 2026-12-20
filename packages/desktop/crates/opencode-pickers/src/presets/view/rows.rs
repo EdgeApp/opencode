@@ -11,7 +11,7 @@ use opencode_ui::virtual_key::{with_prefixed_key, with_u64_key};
 use rune::{Color, El, Span, TextStyle, Tx, col, el, icon, rich, row, text};
 use rustc_hash::FxHasher;
 
-use super::{ROW_TEXT, keys_label, maker_icon, mod_label, offer_name, offer_tag, speed_mark};
+use super::{ROW_TEXT, keys_label, maker_icon, mod_label, offer_name, offer_tag, provider_name, speed_mark};
 use crate::presets::actions::{choose_row, toggle_favorite_row};
 use crate::presets::reorder::{self, Placement, ROW_H};
 use crate::presets::state::{Row, RowKind};
@@ -25,7 +25,7 @@ const KEY_SLOT: TextStyle = TextStyle::new(11.0, 530.0).lh(14.0).features("\"tnu
 struct PresetRowData<'a> {
     r: &'a Row<'a>,
     number: Option<usize>,
-    host: Option<&'a str>,
+    provider: &'a str,
     is_active: bool,
     is_cur: bool,
     drag: Option<(usize, Placement)>,
@@ -64,7 +64,7 @@ fn preset_row_hash(
     (
         &d.r.preset,
         d.number,
-        d.host,
+        d.provider,
         opencode_ui::style::hover_none(),
         d.is_active,
         d.is_cur,
@@ -130,20 +130,17 @@ fn preset_row_inner(
     if let Some(sp) = d.r.preset.speed.as_deref() {
         name_group = name_group.child(speed_mark(p, sp, d.offered));
     }
-    if let Some(host) = d.host {
-        // Keep short providers at their natural width so the discount follows immediately.
-        // When space runs out, fade the provider (including its separator) before the name.
-        name_group = name_group.child(
-            text(format!("·  {host}"))
-                .key("preset-host")
-                .font(ROW_TEXT)
-                .color(p.faint)
-                .truncate_fade()
-                .shrink_by(1000.0)
-                .help_when_truncated(host)
-                .help_above(),
-        );
-    }
+    // When space runs out, fade the provider (including its separator) before the name.
+    name_group = name_group.child(
+        text(format!("·  {}", d.provider))
+            .key("preset-host")
+            .font(ROW_TEXT)
+            .color(p.faint)
+            .truncate_fade()
+            .shrink_by(1000.0)
+            .help_when_truncated(d.provider)
+            .help_above(),
+    );
     if let Some(offer) = d.offer {
         let mut tag = offer_tag(p, short_offer_label(offer));
         if let Some(date) = dated_offer_label(offer) {
@@ -262,7 +259,6 @@ pub(super) fn memo_preset_row<S: PickerHost>(
     pk: &Pickers,
     r: &Row<'_>,
     number: Option<usize>,
-    host: Option<&str>,
     is_active: bool,
     is_cur: bool,
     query: &str,
@@ -273,7 +269,7 @@ pub(super) fn memo_preset_row<S: PickerHost>(
     let data = PresetRowData {
         r,
         number,
-        host,
+        provider: provider_name(pk, r.model),
         is_active,
         is_cur,
         drag,

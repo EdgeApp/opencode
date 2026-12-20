@@ -1,8 +1,6 @@
 //! State, list derivation, and row actions for the model preset menu
 //! (`packages/app/src/providers/models/preset-menu.tsx`, `opencode#69456`).
 
-use std::collections::hash_map::Entry as MapEntry;
-
 use opencode_kit::model::{Model, ModelRef};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -10,7 +8,7 @@ use super::actions::ops;
 use super::free::{free_row, is_free_model};
 use super::{
     Offer, OfferFilter, PRESET_SLOTS, Preset, account_name, account_of_str, offer_of, offer_query,
-    provider_display_name, speed_for, speed_query,
+    speed_for, speed_query,
 };
 use crate::{PickerHost, Pickers, search};
 
@@ -99,7 +97,6 @@ pub enum Entry<'a> {
     Row {
         row: Row<'a>,
         number: Option<usize>,
-        host: Option<String>,
     },
     Heading {
         label: String,
@@ -416,36 +413,23 @@ fn offers_list<'a>(pk: &'a Pickers, valid: &[ValidPreset<'a>]) -> Vec<OfferEntry
 pub(super) fn group_rows<'a>(pk: &Pickers, rows: Vec<Row<'a>>) -> Vec<Entry<'a>> {
     let total = rows.len();
     let mut index: FxHashMap<&'a str, usize> = FxHashMap::default();
-    let mut groups: Vec<(Vec<Row<'a>>, &'a str, bool)> = Vec::new();
+    let mut groups: Vec<Vec<Row<'a>>> = Vec::new();
     for row in rows {
         let acc = model_account_str(pk, row.model);
-        let provider = row.model.provider();
-        match index.entry(acc) {
-            MapEntry::Occupied(entry) => {
-                let (bucket, first_provider, mixed) = &mut groups[*entry.get()];
-                if provider != *first_provider {
-                    *mixed = true;
-                }
-                bucket.push(row);
-            }
-            MapEntry::Vacant(entry) => {
-                entry.insert(groups.len());
-                groups.push((vec![row], provider, false));
-            }
-        }
+        let slot = index.entry(acc).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[*slot].push(row);
     }
     let mut out = Vec::with_capacity(total + groups.len());
-    for (group, _, mixed) in groups {
+    for group in groups {
         if let Some(first) = group.first() {
             out.push(Entry::Heading {
                 label: model_account_name(pk, first.model),
             });
         }
-        for row in group {
-            let host = mixed
-                .then(|| provider_display_name(&row.model.group, integration_of(pk, row.model)));
-            out.push(Entry::Row { row, number: None, host });
-        }
+        out.extend(group.into_iter().map(|row| Entry::Row { row, number: None }));
     }
     out
 }
@@ -468,12 +452,11 @@ pub(super) fn number_rows(entries: Vec<Entry<'_>>) -> Vec<Entry<'_>> {
     entries
         .into_iter()
         .map(|entry| match entry {
-            Entry::Row { row, host, .. } => {
+            Entry::Row { row, .. } => {
                 slot += 1;
                 Entry::Row {
                     row,
                     number: (slot <= PRESET_SLOTS).then_some(slot),
-                    host,
                 }
             }
             other => other,
