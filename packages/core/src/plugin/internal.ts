@@ -53,6 +53,7 @@ import { Integration } from "../integration.js"
 import { Job } from "../job.js"
 import { KV } from "../kv.js"
 import { Location } from "../location.js"
+import { LocationLifecycle } from "../location-lifecycle.js"
 import { Machines } from "../machine/machines.js"
 import { ModelsDev } from "../models-dev.js"
 import { Mcp } from "../mcp/index.js"
@@ -180,6 +181,7 @@ const nodes = [
   aiClient,
   aiHttpClient,
   Location.node,
+  LocationLifecycle.node,
   Machines.node,
   ModelsDev.node,
   Mcp.node,

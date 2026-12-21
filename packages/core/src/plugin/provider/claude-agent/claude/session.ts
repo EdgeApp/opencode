@@ -15,7 +15,11 @@ interface Turn {
 
 export type Interface = Awaited<ReturnType<typeof start>>
 
-export async function start(options: Options) {
+export async function start(
+  options: Options,
+  // Called when the process starts or stops having background work Claude Code counts as activity.
+  onBackground?: (busy: boolean) => void,
+) {
   const { query } = await ClaudeSDK.load()
   let input!: ReadableStreamDefaultController<SDKUserMessage>
   const prompt = new ReadableStream<SDKUserMessage>({
@@ -31,6 +35,7 @@ export async function start(options: Options) {
   let failure: unknown
   let stopping: Promise<void> | undefined
   let persisted = false
+  let background = false
   const ready = session.initializationResult().then((init): ClaudeProbe.Result => {
     const error = ClaudeProbe.versionError(init.claude_code_version)
     if (error) throw error
@@ -53,6 +58,14 @@ export async function start(options: Options) {
         if (turn) {
           turn.messages.push(message)
           turn.wake?.()
+        }
+        if (message.type === "system" && message.subtype === "background_tasks_changed") {
+          // Each message replaces the whole set. Ambient tasks, such as watchers, are not activity.
+          const busy = message.tasks.some((task) => !task.ambient)
+          if (busy !== background) {
+            background = busy
+            onBackground?.(busy)
+          }
         }
         if (message.type === "assistant" || message.type === "result") persisted = true
         if (message.type === "result") finishTurn()
@@ -143,6 +156,9 @@ export async function start(options: Options) {
     },
     get persisted() {
       return persisted
+    },
+    get background() {
+      return background
     },
     get running() {
       return !!turn && !turn.finished
