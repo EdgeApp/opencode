@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
 import { ClaudeQueryOptions } from "@opencode/core/plugin/provider/claude-agent/claude/query-options"
+import type { NativePermission } from "@opencode/core/plugin/provider/claude-agent/tools/native-permission"
 import { PendingTools } from "@opencode/core/plugin/provider/claude-agent/tools/pending"
+import { Effect } from "effect"
 import { FakeClaude } from "../lib/fake-claude"
 import { FakeIO } from "../lib/fake-io"
 
@@ -21,7 +23,21 @@ const tool: LanguageModelV3FunctionTool = {
   inputSchema: { type: "object", properties: {} },
 }
 
-const options = (input: { native?: ClaudeQueryOptions.Native; tools?: LanguageModelV3FunctionTool[] } = {}) =>
+const bridge: NativePermission.Bridge = {
+  sessionID: "ses_native",
+  directory: "/tmp/project",
+  assert: () => Effect.void,
+  forms: { ask: () => Effect.die("unused") },
+  run: (effect) => Effect.runPromise(effect),
+}
+
+const options = (
+  input: {
+    native?: ClaudeQueryOptions.Native
+    tools?: LanguageModelV3FunctionTool[]
+    bridge?: NativePermission.Bridge
+  } = {},
+) =>
   ClaudeQueryOptions.session({
     executable: FakeIO.EXECUTABLE,
     io: FakeIO.make({ claude: FakeClaude.make([]), env: INHERITED }),
@@ -36,6 +52,7 @@ const options = (input: { native?: ClaudeQueryOptions.Native; tools?: LanguageMo
     persist: true,
     resume: "claude-session",
     native: input.native,
+    bridge: input.bridge,
   })
 
 const native = (permissionMode: ClaudeQueryOptions.Native["permissionMode"] = "bypassPermissions") =>
@@ -175,6 +192,17 @@ describe("Claude query options", () => {
       const result = await native(mode)
       expect(result.permissionMode).toBe(mode)
       expect(result.allowDangerouslySkipPermissions).toBeUndefined()
+    }
+  })
+
+  test("only native mode installs canUseTool, in every permission mode", async () => {
+    const opencode = await options({ bridge })
+    expect(opencode.canUseTool).toBeUndefined()
+    expect(opencode.permissionMode).toBe("dontAsk")
+    for (const permissionMode of ClaudeQueryOptions.PERMISSION_MODES) {
+      const result = await options({ bridge, native: { permissionMode, idleDays: 7, maxProcesses: 8 } })
+      expect(result.permissionMode).toBe(permissionMode)
+      expect(result.canUseTool).toEqual(expect.any(Function))
     }
   })
 })

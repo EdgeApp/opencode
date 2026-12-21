@@ -18,6 +18,7 @@ import { Checkpoints } from "../sync/checkpoints.js"
 import { SyncDecision } from "../sync/decide.js"
 import { CatchUp } from "../sync/catch-up.js"
 import { ConvertToClaudeMessage } from "../language-model/convert-to-claude-message.js"
+import type { NativePermission } from "../tools/native-permission.js"
 import { PendingTools } from "../tools/pending.js"
 import { ToolNames } from "../tools/names.js"
 import { ToolResult } from "../tools/result.js"
@@ -71,6 +72,17 @@ interface Entry {
   used: number
   // Picked to make room under the process cap and stopping
   retiring?: boolean
+}
+
+export interface AttachInput {
+  readonly io: ClaudeIO.Interface
+  readonly status: ClaudeStatus.Interface
+  readonly storage: SessionRecord.Storage
+  readonly directory: string
+  // Keeps the location loaded while it has a live native process, as an open terminal does.
+  readonly retain?: Effect.Effect<void, never, Scope.Scope>
+  // OpenCode's permission check and form service, which native chats ask Claude Code's prompts and questions with
+  readonly ask?: Pick<NativePermission.Bridge, "assert" | "forms">
 }
 
 export interface Interface {
@@ -171,16 +183,21 @@ export function registry() {
     yield* closeEntries()
   })
 
-  const attach = Effect.fn("ClaudeSessions.attach")(function* (input: {
-    readonly io: ClaudeIO.Interface
-    readonly status: ClaudeStatus.Interface
-    readonly storage: SessionRecord.Storage
-    readonly directory: string
-    // Keeps the location loaded while it has a live native process, as an open terminal does.
-    readonly retain?: Effect.Effect<void, never, Scope.Scope>
-  }) {
+  const attach = Effect.fn("ClaudeSessions.attach")(function* (input: AttachInput) {
     const scope = yield* Effect.scope
-    const runFork = Effect.runForkWith(yield* Effect.context<never>())
+    const context = yield* Effect.context<never>()
+    const runFork = Effect.runForkWith(context)
+    const runPromise = Effect.runPromiseWith(context)
+    // The callback lives as long as the Claude process, so it outlasts the request that started it.
+    const bridge = (request: Request): NativePermission.Bridge | undefined =>
+      request.native && request.sessionID && input.ask
+        ? {
+            ...input.ask,
+            sessionID: request.sessionID,
+            directory: input.directory,
+            run: (effect, signal) => runPromise(effect, { signal }),
+          }
+        : undefined
     const records = SessionRecord.make(input.storage)
     let retained = 0
     let hold: Scope.Closeable | undefined
@@ -267,6 +284,7 @@ export function registry() {
                   persist: request.sessionID !== undefined,
                   resume: entry.record?.claudeSessionID,
                   native: request.native,
+                  bridge: bridge(request),
                 }),
                 (busy) => {
                   if (!busy) runFork(backgroundDone(entry))
