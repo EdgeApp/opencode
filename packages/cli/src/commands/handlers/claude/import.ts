@@ -16,6 +16,7 @@ export default Runtime.handler(
       project: Option.getOrUndefined(input.project),
       since: Option.getOrUndefined(input.since),
       model: Option.getOrUndefined(input.model),
+      stateDir: Option.getOrUndefined(input.stateDir),
       server: Option.getOrUndefined(server),
       password: password ? Redacted.value(password) : undefined,
     }

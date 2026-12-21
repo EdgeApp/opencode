@@ -466,6 +466,7 @@ pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
                     Param::Flag(string("project", "Only sessions whose working directory is inside this path")),
                     Param::Flag(string("since", "Only sessions changed on or after this date")),
                     Param::Flag(string("model", "claude-agent model the imported chats use (default: the server's)")),
+                    CLAUDE_STATE_DIR,
                 ]),
         ]),
         Spec::new("models", "List all available models").globals(SERVER_FLAGS),

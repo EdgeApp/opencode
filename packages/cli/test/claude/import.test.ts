@@ -211,6 +211,44 @@ describe("convert (U19)", () => {
     expect(messages[0]!.time.created).toBe(42)
   })
 
+  test("Claude Code's injected entries are no prompts, and an image sent alone starts its own turn", () => {
+    const user = (uuid: string, content: unknown, extra: Partial<ClaudeImport.Transcript> = {}) =>
+      ({ type: "user", uuid, session_id: CLAUDE, parent_tool_use_id: null, message: { role: "user", content }, ...extra }) as ClaudeImport.Transcript
+    const reply = (uuid: string, text: string) =>
+      ({
+        type: "assistant",
+        uuid,
+        session_id: CLAUDE,
+        parent_tool_use_id: null,
+        message: { role: "assistant", content: [{ type: "text", text }] },
+      }) as ClaudeImport.Transcript
+    const messages = ClaudeImport.convert(
+      [
+        user("u1", "Use the skill"),
+        user("m1", [{ type: "text", text: "Base directory for this skill: /skills/x\n\nDo X." }], { is_meta: true }),
+        user("m2", [{ type: "text", text: "Base directory for this skill: /skills/y" }]),
+        reply("a1", "Done X."),
+        user("i1", [{ type: "text", text: "[Request interrupted by user]" }]),
+        user("c1", "<command-name>/model</command-name>\n<command-message>model</command-message>"),
+        user("c2", "<local-command-stdout>Set model to opus</local-command-stdout>"),
+        user("s1", "This session is being continued from a previous conversation.", { isCompactSummary: true }),
+        user("p1", [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }]),
+        reply("a2", "A red square."),
+      ],
+      { model: "opus", time: 1, id: ids() },
+    )
+    expect(messages.map((message) => (message.type === "user" ? `user: ${message.text}` : "assistant"))).toEqual([
+      "user: Use the skill",
+      "assistant",
+      "user: [Image]",
+      "assistant",
+    ])
+    const last = messages[3]
+    expect(last?.type === "assistant" && last.content).toEqual([
+      { type: "text", text: "A red square.", native: { sessionID: CLAUDE, messageID: "a2" } },
+    ])
+  })
+
   test("a title is the summary, else the first prompt, one line and at most 100 characters", () => {
     expect(ClaudeImport.title({ sessionId: CLAUDE, summary: "Code  word\nMANGO", lastModified: 0 })).toBe(
       "Code word MANGO",
@@ -443,6 +481,34 @@ describe("run (U20, U21)", () => {
     }
   })
 
+  test("a re-run skips transcripts OpenCode ran itself, such as the session a chat left when it branched", async () => {
+    const api = server()
+    try {
+      await ports(api.port)
+      // The branched-from session no chat names any more, written by OpenCode's own Claude Code process.
+      const dir = path.join(account, "projects", "-anywhere")
+      await mkdir(dir, { recursive: true })
+      await writeFile(
+        path.join(dir, `${NESTED}.jsonl`),
+        [
+          JSON.stringify({ type: "file-history-snapshot", messageId: "x" }),
+          JSON.stringify({ type: "user", uuid: "u", sessionId: NESTED, entrypoint: "opencode", message: {} }),
+        ].join("\n") + "\n",
+      )
+      await writeFile(
+        path.join(dir, `${CLAUDE}.jsonl`),
+        JSON.stringify({ type: "user", uuid: "u", sessionId: CLAUDE, entrypoint: "cli", message: {} }) + "\n",
+      )
+      const fake = host({ listed: [listed()[0]!, listed()[4]!] })
+      const result = await ClaudeImport.run({ configDir: account, stateDir: state }, fake.value)
+      expect(fake.reads.map((read) => read.sessionID)).toEqual([CLAUDE])
+      expect(result).toMatchObject({ held: 0, opencode: 1, read: 1, skipped: 0 })
+      expect(result.imported.map((item) => item.claudeSessionID)).toEqual([CLAUDE])
+    } finally {
+      api.handle.stop(true)
+    }
+  })
+
   test("fails with the folder named when no server is recorded and none is given", async () => {
     await expect(ClaudeImport.run({ configDir: account, stateDir: state }, host().value)).rejects.toThrow(
       `No OpenCode server is recorded for ${account}`,
@@ -511,12 +577,36 @@ describe("handler", () => {
     project: Option.some(project),
     since: Option.none(),
     model: Option.some("opus"),
+    stateDir: Option.none(),
   })
 
   test("reports a failure on stderr with exit code 1", async () => {
     const result = await capture(() => Effect.runPromise(importHandler(input(path.join(scratch, "missing")))))
     expect(result.err).toContain("Error: Claude account folder not found")
     expect(result.failed).toBe(1)
+  })
+
+  test("--state-dir finds the server an install with a custom state directory recorded", async () => {
+    const api = server()
+    const saved = process.env.CLAUDE_CONFIG_DIR
+    try {
+      await ports(api.port)
+      const result = await capture(() =>
+        Effect.runPromise(
+          importHandler({ ...input(account), stateDir: Option.some(state) }).pipe(
+            Effect.provideService(Server, Option.none()),
+            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+          ),
+        ),
+      )
+      expect(result.err).toBe("")
+      expect(result.out).toContain(`Claude sessions in ${account}`)
+      expect(api.requests.some((request) => request.path === "/api/session")).toBe(true)
+    } finally {
+      api.handle.stop(true)
+      if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = saved
+    }
   })
 
   test("reads the folder with the Agent SDK and imports into the --server it is given", async () => {

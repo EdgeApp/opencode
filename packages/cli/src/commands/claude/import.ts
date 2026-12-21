@@ -5,14 +5,18 @@ import { Service } from "@opencode/client/effect/service"
 import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { ClaudeNative } from "@opencode/util/claude-native"
-import { readFile, realpath } from "node:fs/promises"
+import { createReadStream } from "node:fs"
+import { readFile, readdir, realpath } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { createInterface } from "node:readline"
 import { ClaudeAccounts } from "./accounts"
 
 const PROVIDER = "claude-agent"
 const AGENT = "build"
 const PAGE = 200
+// The `entrypoint` Claude Code writes on each transcript entry of a session OpenCode ran (CLAUDE_CODE_ENTRYPOINT)
+const OPENCODE_ENTRYPOINT = "opencode"
 
 export interface Options {
   readonly configDir?: string
@@ -45,6 +49,9 @@ export interface Transcript {
   readonly message: unknown
   readonly parent_tool_use_id: string | null
   readonly timestamp?: string
+  /** Set on entries Claude Code injected (skill bodies, command output, caveats) and on compact summaries. */
+  readonly is_meta?: boolean
+  readonly isCompactSummary?: boolean
 }
 
 export interface Endpoint {
@@ -60,6 +67,8 @@ export interface Host {
   readonly configDir?: string
   readonly listSessions: (configDir: string) => Promise<readonly Listed[]>
   readonly getSessionMessages: (sessionID: string, configDir: string, cwd?: string) => Promise<readonly Transcript[]>
+  /** The `entrypoint` the session's transcript was written under, read from its first entries. */
+  readonly entrypoint: (sessionID: string, configDir: string) => Promise<string | undefined>
   readonly client: (endpoint: Endpoint) => OpenCodeClient
   readonly print: (line: string) => void
   readonly warn: (line: string) => void
@@ -70,6 +79,8 @@ export interface Host {
 export interface Result {
   readonly imported: readonly { readonly claudeSessionID: string; readonly sessionID: string }[]
   readonly held: number
+  /** Sessions OpenCode itself ran, which no live chat names any more */
+  readonly opencode: number
   readonly skipped: number
   readonly read: number
   readonly failed: number
@@ -255,12 +266,17 @@ export function convert(
         call.time = { ...call.time, ran: time, completed: time }
         if (reply) reply.time.completed = Math.max(reply.time.completed, time)
       }
-      const text = blocks(entry.message)
+      if (entry.is_meta || entry.isCompactSummary) continue
+      const content = blocks(entry.message)
+      const text = content
         .flatMap((block) => (block.type === "text" && typeof block.text === "string" ? [block.text] : []))
         .join("\n")
-      if (!text.trim()) continue
+      if (injected(text)) continue
+      // An image or document sent without text is still a prompt, and Claude's answer is its own reply.
+      const attached = content.some((block) => block.type === "image" || block.type === "document")
+      if (!text.trim() && !attached) continue
       reply = undefined
-      messages.push({ id: id(), type: "user", text, time: { created: time } })
+      messages.push({ id: id(), type: "user", text: text.trim() ? text : "[Image]", time: { created: time } })
       continue
     }
     if (entry.type !== "assistant") continue
@@ -294,6 +310,23 @@ export function convert(
     }
   }
   return messages
+}
+
+// User-role text Claude Code writes itself rather than the person: interrupt markers, local command echoes and
+// skill bodies, for transcripts that do not flag it as meta.
+const INJECTED = [
+  "[Request interrupted by user",
+  "<local-command-stdout>",
+  "<local-command-stderr>",
+  "<local-command-caveat>",
+  "<command-name>",
+  "<command-message>",
+  "Base directory for this skill:",
+]
+
+function injected(text: string) {
+  const start = text.trimStart()
+  return INJECTED.some((prefix) => start.startsWith(prefix))
 }
 
 function open(messages: Message[], id: () => string, model: string, time: number) {
@@ -335,10 +368,15 @@ export async function run(options: Options, host: Host): Promise<Result> {
       (project === undefined || inside(session.cwd, project)) &&
       (after === undefined || session.lastModified >= after),
   )
+  // OpenCode's own sessions: one a chat left when it branched, a deleted chat's, a default-harness chat's.
+  const own = new Set<string>()
+  for (const session of wanted)
+    if ((await host.entrypoint(session.sessionId, dir)) === OPENCODE_ENTRYPOINT) own.add(session.sessionId)
+  const fresh = wanted.filter((session) => !own.has(session.sessionId))
   const counts = { held: listed.filter((session) => ids.has(session.sessionId)).length, failed: 0 }
   const imported: Array<{ claudeSessionID: string; sessionID: string }> = []
-  const chosen = wanted.length > 0 ? await model(client, options.model, project ?? wanted[0]!.cwd, host.sleep) : ""
-  for (const session of wanted) {
+  const chosen = fresh.length > 0 ? await model(client, options.model, project ?? fresh[0]!.cwd, host.sleep) : ""
+  for (const session of fresh) {
     const cwd = session.cwd!
     const transcript = await host.getSessionMessages(session.sessionId, dir, cwd)
     const created = session.createdAt ?? session.lastModified
@@ -381,12 +419,13 @@ export async function run(options: Options, host: Host): Promise<Result> {
   const result = {
     imported,
     held: counts.held,
+    opencode: own.size,
     skipped: listed.length - wanted.length - counts.held,
-    read: wanted.length,
+    read: fresh.length,
     failed: counts.failed,
   }
   host.print(
-    `Imported ${result.imported.length} of ${listed.length} Claude sessions in ${dir}: ${result.held} already imported, ${result.skipped} outside the filters, ${result.read} transcripts read, ${result.failed} failed`,
+    `Imported ${result.imported.length} of ${listed.length} Claude sessions in ${dir}: ${result.held} already imported, ${result.opencode} run by OpenCode, ${result.skipped} outside the filters, ${result.read} transcripts read, ${result.failed} failed`,
   )
   return result
 }
@@ -407,6 +446,25 @@ export function host(): Host {
       process.env.CLAUDE_CONFIG_DIR = configDir
       return (await sdk.getSessionMessages(sessionID, { dir: cwd })) as Transcript[]
     },
+    entrypoint: (() => {
+      // Each folder's transcripts by session ID, listed once per run
+      const indexes = new Map<string, Promise<Map<string, string>>>()
+      const index = async (configDir: string) => {
+        const projects = path.join(configDir, "projects")
+        const files = new Map<string, string>()
+        for (const project of await readdir(projects).catch(() => [])) {
+          for (const name of await readdir(path.join(projects, project)).catch(() => [])) {
+            if (name.endsWith(".jsonl")) files.set(name.slice(0, -".jsonl".length), path.join(projects, project, name))
+          }
+        }
+        return files
+      }
+      return async (sessionID: string, configDir: string) => {
+        if (!indexes.has(configDir)) indexes.set(configDir, index(configDir))
+        const file = (await indexes.get(configDir)!).get(sessionID)
+        return file === undefined ? undefined : entrypoint(file)
+      }
+    })(),
     client: (endpoint) =>
       OpenCode.make({
         baseUrl: endpoint.url,
@@ -417,6 +475,26 @@ export function host(): Host {
       }),
     print: (line) => process.stdout.write(line + os.EOL),
     warn: (line) => process.stderr.write(line + os.EOL),
+  }
+}
+
+// Claude Code writes `entrypoint` on its conversation entries; a few bookkeeping lines may come first.
+const ENTRYPOINT_LINES = 50
+
+async function entrypoint(file: string) {
+  const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
+  try {
+    let read = 0
+    for await (const line of lines) {
+      if (++read > ENTRYPOINT_LINES) return
+      if (!line.includes('"entrypoint"')) continue
+      const entry: unknown = JSON.parse(line)
+      if (isRecord(entry) && typeof entry.entrypoint === "string") return entry.entrypoint
+    }
+  } catch {
+    return
+  } finally {
+    lines.close()
   }
 }
 

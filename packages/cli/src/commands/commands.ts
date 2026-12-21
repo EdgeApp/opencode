@@ -422,6 +422,7 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
               Flag.withDescription("claude-agent model the imported chats use (default: the server's)"),
               Flag.optional,
             ),
+            stateDir: ClaudeAccountParams.stateDir,
           },
         }),
       ],
