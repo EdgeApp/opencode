@@ -129,6 +129,8 @@ export function stateDir(options: Options, home: string) {
 
 /** Each `.claude` and `.claude-*` directory under `root`, with its label, canonical path and login. */
 export async function discover(root: string, home: string): Promise<Folder[]> {
+  // Only the home's `.claude` is Claude Code's unnamed default; under another root it is a folder like any other.
+  const atHome = path.resolve(root) === path.resolve(home)
   const names = (await readdir(root))
     .filter((name) => name === ".claude" || (name.startsWith(".claude-") && LABEL.test(name.slice(".claude-".length))))
     // `.claude` is labelled `default`, so `.claude-default` would take over its service, port and data.
@@ -147,7 +149,7 @@ export async function discover(root: string, home: string): Promise<Folder[]> {
       const dir = await realpath(found)
       // The default folder keeps its login in the home's `.claude.json`; every other folder keeps it inside itself.
       const login = await readFile(
-        name === ".claude" ? path.join(home, ".claude.json") : path.join(dir, ".claude.json"),
+        name === ".claude" && atHome ? path.join(home, ".claude.json") : path.join(dir, ".claude.json"),
         "utf8",
       )
         .then((text) => JSON.parse(text) as { oauthAccount?: { emailAddress?: string; accountUuid?: string } })

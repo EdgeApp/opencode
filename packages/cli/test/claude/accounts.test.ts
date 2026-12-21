@@ -123,6 +123,20 @@ describe("U24 discovery", () => {
     expect(folders.every((folder) => !folder.dir.endsWith("/"))).toBe(true)
   })
 
+  test("under a root other than the home, .claude reads its login from inside itself, not the home's", async () => {
+    const root = path.join(scratch, "other-root")
+    await mkdir(path.join(root, ".claude"), { recursive: true })
+    const [folder] = await ClaudeAccounts.discover(root, home)
+    // The home's default login is not this folder's, so it is not logged in.
+    expect(folder).toMatchObject({ label: "default", dir: path.join(root, ".claude"), loggedIn: false })
+    expect(folder!.email).toBeUndefined()
+    await writeFile(
+      path.join(root, ".claude", ".claude.json"),
+      JSON.stringify({ oauthAccount: { emailAddress: "root@example.com", accountUuid: "uuid-root" } }),
+    )
+    expect((await ClaudeAccounts.discover(root, home))[0]).toMatchObject({ email: "root@example.com", loggedIn: true })
+  })
+
   test("the default host's home is the login user's, not $HOME", () => {
     expect(process.env.HOME).toBe(path.join(scratch, "elsewhere"))
     const host = ClaudeAccounts.host()
