@@ -220,6 +220,18 @@ export interface SessionStep {
    */
   readonly messages: Array<{ text: string; description?: string; metadata?: Record<string, unknown> }>
 }
+/**
+ * Runs when a revert is staged for a Session, inside its location and before any file is captured or restored.
+ * `model` is the Session's current model. Set `refuse` to refuse the revert with that message; nothing is restored.
+ * Experimental.
+ */
+export interface SessionRevert {
+  readonly sessionID: Session.ID
+  readonly model: Model.Ref | undefined
+  readonly messageID: SessionMessage.ID
+  refuse?: string
+}
+
 export interface SessionHooks {
   readonly fork: { readonly sessionID: Session.ID }
   readonly prompt: SessionPrompt
@@ -237,6 +249,7 @@ export interface SessionHooks {
   readonly retry: SessionRetry
   readonly "experimental.step": SessionStep
   readonly "experimental.idle": SessionIdle
+  readonly "experimental.revert": SessionRevert
 }
 
 export type SessionDomain = Pick<

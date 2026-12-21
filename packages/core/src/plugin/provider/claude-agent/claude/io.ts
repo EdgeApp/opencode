@@ -17,6 +17,8 @@ export interface Interface {
   readonly sessionExists: (sessionID: string, configDir?: string) => Promise<boolean>
   readonly fork: (sessionID: string, messageID: string, configDir?: string) => Promise<ClaudeFork.Result | undefined>
   readonly remove: (sessionID: string, configDir?: string) => Promise<void>
+  // The uuid of the last message in the session's chain, which after a compaction starts at Claude's summary
+  readonly lastMessage: (sessionID: string, configDir?: string) => Promise<string | undefined>
 }
 
 export const real: Interface = {
@@ -48,6 +50,16 @@ export const real: Interface = {
   },
   remove: (sessionID, configDir) =>
     configDir ? inFolder(configDir, "remove", [sessionID]) : helpers.remove(sessionID),
+  lastMessage: async (sessionID, configDir) => {
+    if (!configDir) return helpers.lastMessage(sessionID)
+    try {
+      return await inFolder(configDir, "lastMessage", [sessionID])
+    } catch (error) {
+      // Without the worker, the checkpoint is kept without a Claude message, so a fork after it starts fresh.
+      if (error instanceof WorkerUnavailableError) return undefined
+      throw error
+    }
+  },
 }
 
 class WorkerUnavailableError extends Error {}
@@ -57,6 +69,10 @@ export const helpers = {
   remove: async (sessionID: string) => {
     const { deleteSession } = await ClaudeSDK.load()
     await deleteSession(sessionID)
+  },
+  lastMessage: async (sessionID: string) => {
+    const { getSessionMessages } = await ClaudeSDK.load()
+    return (await getSessionMessages(sessionID)).at(-1)?.uuid
   },
 }
 
