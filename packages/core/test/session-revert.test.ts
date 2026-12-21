@@ -8,11 +8,15 @@ import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { CodeModeRepl } from "@opencode/core/codemode/repl"
 import { Database } from "@opencode/core/database/database"
+import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Job } from "@opencode/core/job"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import type { Context as PluginContext } from "@opencode/plugin/effect/plugin"
+import { ClaudeSessionHooks } from "@opencode/core/plugin/provider/claude-agent/session"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
@@ -31,26 +35,24 @@ import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
-const it = testEffect(
-  AppNodeBuilder.build(
-    LayerNode.group([
-      Database.node,
-      Bus.node,
-      CodeModeRepl.node,
-      Job.node,
-      SessionProjector.node,
-      SessionInbox.node,
-      Session.node,
-      LocationServiceMap.node,
-    ]),
-    [
-      Bus.node.replace(Bus.configured({ persist: true })),
-      Global.node.replace(tempGlobalLayer),
-      SessionExecution.node.replace(SessionExecution.noopLayer),
-      offlineModels,
-    ],
-  ),
-)
+const nodes = LayerNode.group([
+  Database.node,
+  Bus.node,
+  CodeModeRepl.node,
+  Job.node,
+  SessionProjector.node,
+  SessionInbox.node,
+  Session.node,
+  LocationServiceMap.node,
+])
+const replacements = [
+  Bus.node.replace(Bus.configured({ persist: true })),
+  Global.node.replace(tempGlobalLayer),
+  SessionExecution.node.replace(SessionExecution.noopLayer),
+  offlineModels,
+]
+
+const it = testEffect(AppNodeBuilder.build(nodes, replacements))
 
 describe("Session.revert files", () => {
   it.live(
@@ -309,5 +311,174 @@ describe("Session.revert files", () => {
           repl.forget(created.id)
         }
       }).pipe(Effect.scoped),
+  )
+})
+
+describe("Session.revert refused by a plugin", () => {
+  // These boot a Location but watch no files, so the watcher is off, as in the other suites that boot one. Under Bun
+  // 1.4.4 a native FSEvents subscribe, such as the config directory's, can stay unresolved on an idle event loop until a
+  // timer wakes it, up to the watcher's 10 s subscribe timeout, and the Location's boot waits on it.
+  const it = testEffect(
+    AppNodeBuilder.build(nodes, [...replacements, Watcher.node.replace(Watcher.configured({ enabled: false }))]),
+  )
+  const claudeModel = Model.Ref.make({ providerID: Provider.ID.make("claude-agent"), id: Model.ID.make("haiku") })
+
+  // A session whose one step edited a tracked file, ready to undo
+  const edited = Effect.fn(function* (directory: string, model?: Model.Ref) {
+    const file = path.join(directory, "tracked.txt")
+    yield* Effect.promise(async () => {
+      await fs.mkdir(directory)
+      await Bun.write(file, "Original.\n")
+      await $`git init -q`.cwd(directory).quiet()
+      await $`git -c core.fsmonitor=false add .`.cwd(directory).quiet()
+    })
+    const session = yield* Session.Service
+    const database = yield* Database.Service
+    const bus = yield* Bus.Service
+    const created = yield* session.create({ location: { directory: AbsolutePath.make(directory) }, model })
+    const prompt = yield* session.prompt({ sessionID: created.id, text: "Edit the file", resume: false })
+    yield* SessionInbox.promote(database.db, bus, created.id, "steer")
+    const step = Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* plugins.awaitActivation
+      const snapshot = yield* Snapshot.Service
+      const before = (yield* snapshot.capture())!
+      const assistantMessageID = SessionMessage.ID.create()
+      yield* bus.publish(SessionEvent.Step.Started, {
+        sessionID: created.id,
+        assistantMessageID,
+        agent: Agent.defaultID,
+        model: model ?? { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test-provider") },
+        snapshot: before,
+        started: 0,
+      })
+      yield* Effect.promise(() => Bun.write(file, "Assistant edit.\n"))
+      const after = (yield* snapshot.capture())!
+      yield* bus.publish(SessionEvent.Step.Ended, {
+        sessionID: created.id,
+        assistantMessageID,
+        finish: "stop",
+        cost: Money.USD.zero,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        snapshot: after,
+        files: yield* snapshot.files({ from: before, to: after }),
+      })
+    })
+    return { created, prompt, file, step }
+  })
+
+  it.live(
+    "triggers experimental.revert in the location scope, and a refusal fails before any file is restored",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped()
+        const { created, prompt, file, step } = yield* edited(path.join(tmp.path, "project"))
+        const session = yield* Session.Service
+        const locations = yield* LocationServiceMap.Service
+        yield* Effect.gen(function* () {
+          yield* step
+          const seen: unknown[] = []
+          const hooks = yield* PluginHooks.Service
+          yield* hooks.register("session", "experimental.revert", (event) =>
+            Effect.sync(() => {
+              seen.push({ sessionID: event.sessionID, messageID: event.messageID })
+              event.refuse = "Not here."
+            }),
+          )
+          const refused = yield* session.revert.stage({ sessionID: created.id, messageID: prompt.id }).pipe(Effect.flip)
+          expect(refused).toBeInstanceOf(Session.RevertRefusedError)
+          expect(refused).toMatchObject({ sessionID: created.id, message: "Not here." })
+          expect(seen).toEqual([{ sessionID: created.id, messageID: prompt.id }])
+          expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("Assistant edit.\n")
+          expect((yield* session.get(created.id)).revert).toBeUndefined()
+        }).pipe(Effect.provide(locations.get(created.location)))
+      }),
+    { timeout: 15_000 },
+  )
+
+  it.live(
+    "an undo staged in a session with a model while its plugins activate waits for them, so their refusal applies",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped()
+        const { created, prompt, file, step } = yield* edited(path.join(tmp.path, "project"), claudeModel)
+        const session = yield* Session.Service
+        const locations = yield* LocationServiceMap.Service
+        yield* Effect.gen(function* () {
+          yield* step
+          // A restarted server: the refusing plugin registers its hook only once activation is under way.
+          const plugins = yield* Plugin.Service
+          const release = yield* plugins.hold()
+          const staged = yield* session.revert
+            .stage({ sessionID: created.id, messageID: prompt.id })
+            .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+          yield* Effect.sleep("50 millis")
+          const hooks = yield* PluginHooks.Service
+          yield* hooks.register("session", "experimental.revert", (event) =>
+            Effect.sync(() => {
+              event.refuse = "Not here."
+            }),
+          )
+          yield* release
+          const refused = yield* Fiber.join(staged)
+          expect(refused).toMatchObject({ _tag: "Session.RevertRefusedError", message: "Not here." })
+          expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("Assistant edit.\n")
+          expect((yield* session.get(created.id)).revert).toBeUndefined()
+        }).pipe(Effect.provide(locations.get(created.location)))
+      }),
+    { timeout: 15_000 },
+  )
+
+  it.live(
+    "refuses undo in a native claude-agent session with the fork hint, and stages it in default mode",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped()
+        const { created, prompt, file, step } = yield* edited(path.join(tmp.path, "project"), claudeModel)
+        const session = yield* Session.Service
+        const locations = yield* LocationServiceMap.Service
+        yield* Effect.gen(function* () {
+          yield* step
+          // The claude-agent plugin's session hooks, over a provider whose harness each step sets. Its context holds
+          // only what registering them reads.
+          const hooks = yield* PluginHooks.Service
+          const providers = yield* Provider.Service
+          const context = {
+            session: {
+              hook: (name: "experimental.revert", callback: never, options: never) =>
+                hooks.register("session", name, callback, options),
+            },
+            provider: {
+              get: (input: { providerID: string }) =>
+                providers
+                  .get(Provider.ID.make(input.providerID))
+                  .pipe(
+                    Effect.flatMap((data) =>
+                      data ? Effect.succeed({ data }) : Effect.fail(new Error(`No provider ${input.providerID}`)),
+                    ),
+                  ),
+            },
+          } as unknown as PluginContext
+          yield* ClaudeSessionHooks.register(context, { compact: () => Effect.die("No compaction expected") })
+          const harness = (value?: string) =>
+            providers.transform((editor) => {
+              editor.add({ info: Provider.Info.empty(claudeModel.providerID), models: [] })
+              editor.update(claudeModel.providerID, (provider) => {
+                provider.settings = value ? { harness: value } : {}
+              })
+            })
+
+          yield* harness("native")
+          const refused = yield* session.revert.stage({ sessionID: created.id, messageID: prompt.id }).pipe(Effect.flip)
+          expect(refused).toMatchObject({ _tag: "Session.RevertRefusedError", message: ClaudeSessionHooks.REVERT_REFUSAL })
+          expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("Assistant edit.\n")
+
+          yield* harness(undefined)
+          yield* session.revert.stage({ sessionID: created.id, messageID: prompt.id })
+          expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("Original.\n")
+          expect((yield* session.get(created.id)).revert).toBeDefined()
+        }).pipe(Effect.provide(locations.get(created.location)))
+      }),
+    { timeout: 15_000 },
   )
 })

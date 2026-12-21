@@ -9,6 +9,11 @@ const Record = Schema.Struct({
   history: Schema.optional(Schema.Array(Checkpoint)),
   // After cancellation, Claude owns the partial reply; history ends at the input it received.
   interrupted: Schema.optional(Schema.Boolean),
+  // Index in `history` of the checkpoint group each Claude compaction starts. A prompt OpenCode builds after a
+  // compaction starts there, so it lines up with that segment of the history, not with the history from index 0.
+  compactions: Schema.optional(Schema.Array(Schema.Number)),
+  // The summary of a Claude compaction OpenCode has recorded and no prompt has started at yet
+  compacted: Schema.optional(Schema.String),
 })
 export type Record = typeof Record.Type
 
@@ -33,6 +38,36 @@ export function make(storage: Storage) {
       const folders = yield* storage.scan({ prefix: `${key(sessionID)}:` })
       for (const entry of folders.entries) yield* storage.remove(entry.key)
     }),
+  }
+}
+
+// Where each segment of the history starts: index 0, then each compaction's checkpoint group.
+export function segments(record?: Record) {
+  return [0, ...(record?.compactions ?? [])]
+}
+
+// The segment a prompt built now lines up with: the one after the latest compaction.
+export function current(record?: Record) {
+  const start = record?.compactions?.at(-1)
+  // A segment that starts at a checkpoint group is the user-group prefix, so the input after it does not fold into it.
+  return { start: start ?? 0, history: record?.history?.slice(start ?? 0) ?? [], checkpoint: start !== undefined }
+}
+
+// Claude compactions a record keeps the history of, so each write of it stays bounded however long the chat lives
+export const MAX_SEGMENTS = 8
+
+// The record once a prompt starts at a compaction: its checkpoint group appended, starting a new segment. Past
+// MAX_SEGMENTS the oldest segments go. The first one kept starts at a checkpoint group, so it stays listed as a
+// compaction at 0, behind an empty segment 0. A fork before it starts a fresh Claude session from OpenCode's copy.
+export function afterCompaction(record: Record, checkpoint: Checkpoint): Record {
+  const history = [...(record.history ?? []), checkpoint]
+  const compactions = [...(record.compactions ?? []), history.length - 1]
+  const later = compactions.filter((start) => start > 0)
+  const cut = later.length >= MAX_SEGMENTS ? later[later.length - MAX_SEGMENTS]! : 0
+  return {
+    claudeSessionID: record.claudeSessionID,
+    history: history.slice(cut),
+    compactions: cut > 0 ? later.filter((start) => start >= cut).map((start) => start - cut) : compactions,
   }
 }
 
