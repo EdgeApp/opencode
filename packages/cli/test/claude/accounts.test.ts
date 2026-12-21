@@ -393,7 +393,10 @@ WantedBy=default.target
 
   test("install writes the plist, restarts the job through launchctl and prints each URL", async () => {
     const run = fake({ autoLogin: "tester" })
-    await ClaudeAccounts.install({ root: home, stateDir: state, basePort: 7431, binary: "/opt/opencode" }, run.host)
+    const binary = path.join(bin, "opencode")
+    await writeFile(binary, "#!/bin/sh\n")
+    await chmod(binary, 0o755)
+    await ClaudeAccounts.install({ root: home, stateDir: state, basePort: 7431, binary }, run.host)
     expect(run.calls).toEqual([
       ["launchctl", "bootout", "gui/501/app.opencode.claude.default"],
       ["launchctl", "enable", "gui/501/app.opencode.claude.default"],
@@ -408,6 +411,47 @@ WantedBy=default.target
     expect(run.out).toContain(
       `installed live (live@example.com, ${path.join(scratch, "accounts", "live")}) on port 7432: http://192.168.1.20:7432`,
     )
+  })
+
+  test("relative --binary, --state-dir and --root reach the plist absolute, from the directory install ran in", async () => {
+    const binary = path.join(bin, "opencode")
+    await writeFile(binary, "#!/bin/sh\n")
+    await chmod(binary, 0o755)
+    const cwd = process.cwd()
+    process.chdir(scratch)
+    try {
+      await ClaudeAccounts.install(
+        { root: "home", stateDir: "state", binary: "bin/opencode", only: [path.join(home, ".claude")] },
+        fake({ autoLogin: "tester" }).host,
+      )
+    } finally {
+      process.chdir(cwd)
+    }
+    const plist = await readFile(plistPath("default"), "utf8")
+    expect(plist).toContain(`<string>${binary}</string>`)
+    expect(plist).toContain(`<string>${path.join(state, "password")}</string>`)
+    // The default folder is named as found, under the root made absolute.
+    expect(plist).toContain(path.join(home, ".claude"))
+    expect(plist).not.toContain("<string>bin/opencode</string>")
+    expect(plist).not.toContain("<string>state/password</string>")
+    expect(await exists(path.join(state, "ports.json"))).toBe(true)
+  })
+
+  test("install refuses a --binary that is missing or not executable, before writing anything", async () => {
+    const run = fake({ autoLogin: "tester" })
+    await expect(
+      ClaudeAccounts.install({ root: home, stateDir: state, binary: path.join(bin, "missing") }, run.host),
+    ).rejects.toThrow(`--binary is not a file: ${path.join(bin, "missing")}`)
+    await expect(ClaudeAccounts.install({ root: home, stateDir: state, binary: bin }, run.host)).rejects.toThrow(
+      "--binary is not a file",
+    )
+    const plain = path.join(bin, "plain")
+    await writeFile(plain, "")
+    await expect(ClaudeAccounts.install({ root: home, stateDir: state, binary: plain }, run.host)).rejects.toThrow(
+      `--binary is not executable: ${plain}`,
+    )
+    expect(run.calls).toEqual([])
+    expect(await exists(state)).toBe(false)
   })
 
   test("bootstrap is retried while launchd finishes the bootout, then gives up", async () => {

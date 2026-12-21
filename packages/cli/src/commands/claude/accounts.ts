@@ -124,7 +124,29 @@ export function lanAddress(interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>) {
 }
 
 export function stateDir(options: Options, home: string) {
-  return options.stateDir ?? path.join(home, ".config", "opencode-claude-accounts")
+  return options.stateDir === undefined
+    ? path.join(home, ".config", "opencode-claude-accounts")
+    : path.resolve(options.stateDir)
+}
+
+// launchd and systemd start a job outside the directory the command ran in, so every path the options name is made
+// absolute before it reaches a plist, a unit or the state they read.
+function absolute(options: Options): Options {
+  return {
+    ...options,
+    ...(options.root === undefined ? {} : { root: path.resolve(options.root) }),
+    ...(options.stateDir === undefined ? {} : { stateDir: path.resolve(options.stateDir) }),
+    ...(options.binary === undefined ? {} : { binary: path.resolve(options.binary) }),
+  }
+}
+
+// A job that cannot start would be restarted in a loop by KeepAlive while install reported it installed.
+async function executable(file: string) {
+  const info = await stat(file).catch(() => undefined)
+  if (!info?.isFile()) throw new Error(`--binary is not a file: ${file}`)
+  await access(file, constants.X_OK).catch(() => {
+    throw new Error(`--binary is not executable: ${file}`)
+  })
 }
 
 /** Each `.claude` and `.claude-*` directory under `root`, with its label, canonical path and login. */
@@ -399,8 +421,10 @@ async function bootstrap(host: Host, service: Service, attempt = 1): Promise<voi
   return bootstrap(host, service, attempt + 1)
 }
 
-export async function install(options: Options, host: Host) {
+export async function install(asked: Options, host: Host) {
   supported(host)
+  const options = absolute(asked)
+  if (options.binary !== undefined) await executable(options.binary)
   const state = stateDir(options, host.home)
   const permissionMode = options.permissionMode ?? "bypassPermissions"
   const selected = await select(await discover(options.root ?? host.home, host.home), options.only ?? [])
@@ -481,8 +505,9 @@ async function serviceState(host: Host, item: Service) {
   return (await host.run(["systemctl", "--user", "is-active", item.name])).stdout.trim() || "unknown"
 }
 
-export async function list(options: Options, host: Host) {
+export async function list(asked: Options, host: Host) {
   supported(host)
+  const options = absolute(asked)
   const folders = await discover(options.root ?? host.home, host.home)
   const ports = await readPorts(stateDir(options, host.home))
   const address = host.lanAddress()
@@ -524,8 +549,9 @@ export async function list(options: Options, host: Host) {
   )
 }
 
-export async function uninstall(options: Options, host: Host) {
+export async function uninstall(asked: Options, host: Host) {
   supported(host)
+  const options = absolute(asked)
   const state = stateDir(options, host.home)
   const selected = await select(await discover(options.root ?? host.home, host.home), options.only ?? [])
   const removed = selected
