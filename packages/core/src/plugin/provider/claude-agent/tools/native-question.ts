@@ -22,6 +22,11 @@ interface Question {
 // Plainly dismissed calls, until the stream settles their part. Claude's tool use IDs are unique across sessions.
 const dismissed = new Set<string>()
 
+// Marks a call whose question went unanswered and stopped Claude's turn, so its part settles as dismissed.
+export function dismiss(toolUseID: string) {
+  dismissed.add(toolUseID)
+}
+
 // Whether the call was plainly dismissed. The first check forgets it, since each part settles once.
 export function wasDismissed(toolUseID: string) {
   return dismissed.delete(toolUseID)

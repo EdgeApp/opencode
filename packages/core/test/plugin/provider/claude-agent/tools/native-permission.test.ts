@@ -147,11 +147,22 @@ describe("native permission prompts", () => {
     const abort = new AbortController()
     abort.abort()
     const never = fake({ outcome: Effect.never })
-    expect(await never.canUseTool("Bash", { command: "ls" }, { ...options(), signal: abort.signal })).toEqual({
+    expect(
+      await never.canUseTool("Bash", { command: "ls" }, { ...options("toolu_gone"), signal: abort.signal }),
+    ).toEqual({
       behavior: "deny",
       message: NativePermission.REJECTED,
       interrupt: true,
     })
+    // Remembered as a plain rejection, so Claude's stopped turn ends quietly
+    expect(NativePermission.wasRejected("toolu_gone")).toBe(true)
+    // A question Claude stopped waiting for is dismissed the same way; a subagent's is not remembered.
+    expect(
+      await never.canUseTool("AskUserQuestion", { questions: QUESTIONS }, { ...options("toolu_q_gone"), signal: abort.signal }),
+    ).toEqual({ behavior: "deny", message: NativeQuestion.DISMISSED, interrupt: true })
+    expect(NativeQuestion.wasDismissed("toolu_q_gone")).toBe(true)
+    await never.canUseTool("Bash", { command: "ls" }, { ...options("toolu_sub"), agentID: "a1", signal: abort.signal })
+    expect(NativePermission.wasRejected("toolu_sub")).toBe(false)
   })
 })
 

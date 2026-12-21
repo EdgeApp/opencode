@@ -148,8 +148,15 @@ export function canUseTool(bridge: Bridge): (...args: Parameters<CanUseTool>) =>
       toolName === NativeQuestion.TOOL
         ? NativeQuestion.ask(bridge, input, options)
         : request(bridge, toolName, input, options)
-    return bridge
-      .run(asked, options.signal)
-      .catch((): PermissionResult => ({ behavior: "deny", message: REJECTED, interrupt: true }))
+    // Claude stopped waiting, or the ask could not be served: the call stops Claude's turn as a plain rejection or
+    // dismissal does, and is remembered the same way so the turn ends quietly.
+    return bridge.run(asked, options.signal).catch((): PermissionResult => {
+      const question = toolName === NativeQuestion.TOOL
+      if (options.agentID === undefined) {
+        if (question) NativeQuestion.dismiss(options.toolUseID)
+        else rejected.add(options.toolUseID)
+      }
+      return { behavior: "deny", message: question ? NativeQuestion.DISMISSED : REJECTED, interrupt: true }
+    })
   }
 }
