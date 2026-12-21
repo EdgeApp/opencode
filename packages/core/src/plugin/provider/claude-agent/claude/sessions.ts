@@ -12,6 +12,7 @@ import type {
   LanguageModelV3TextPart,
   LanguageModelV3ToolCallPart,
 } from "@ai-sdk/provider"
+import { Provider } from "@opencode/schema/provider"
 import { Effect, Exit, Fiber, Scope, Semaphore } from "effect"
 import { ClaudeIO } from "./io.js"
 import { ClaudeProbe } from "./probe.js"
@@ -196,6 +197,46 @@ function userText(message: SDKMessage) {
   return text || undefined
 }
 
+// The Claude session and transcript message a native reply part came from, as the stream converter attaches it and
+// `opencode claude import` writes it on an imported terminal session's replies.
+function claudeData(part: { readonly providerOptions?: Record<string, unknown> }) {
+  const data = part.providerOptions?.[Provider.ID.claudeAgent]
+  if (typeof data !== "object" || data === null) return
+  const sessionID = "sessionID" in data ? data.sessionID : undefined
+  const messageID = "messageID" in data ? data.messageID : undefined
+  if (typeof sessionID !== "string" || typeof messageID !== "string") return
+  return { sessionID, messageID }
+}
+
+// A chat with no record whose last reply carries Claude's own IDs, as an imported terminal session's does: the record
+// is rebuilt from them, each reply's checkpoint at its last Claude message, so the chat resumes that Claude session
+// with its whole context instead of starting a new one from OpenCode's copy of the history.
+export function importedRecord(prompt: LanguageModelV3Prompt): SessionRecord.Record | undefined {
+  const end = prompt.findLastIndex((message) => message.role === "assistant")
+  const last = prompt[end]
+  if (!last || last.role !== "assistant") return
+  const claudeSessionID = last.content.flatMap((part) => claudeData(part) ?? []).at(-1)?.sessionID
+  if (!claudeSessionID) return
+  const history = prompt.slice(0, end + 1)
+  const groups = Fingerprint.groups(history)
+  const checkpoints = Checkpoints.build({ prompt: history, reply: [], toolMessages: new Map() })
+  return {
+    claudeSessionID,
+    history: checkpoints.map((checkpoint, index) => {
+      const group = groups[index]!
+      const replies = group.role === "assistant" ? history.slice(group.start, group.end) : []
+      const claudeMessageID = replies
+        .flatMap((message) => (message.role === "assistant" ? message.content : []))
+        .flatMap((part) => {
+          const data = claudeData(part)
+          return data?.sessionID === claudeSessionID ? [data.messageID] : []
+        })
+        .at(-1)
+      return { hash: checkpoint.hash, claudeMessageID: checkpoint.claudeMessageID ?? claudeMessageID }
+    }),
+  }
+}
+
 // OpenCode's prompt after a compaction opens with its checkpoint message, which carries the summary.
 function startsAtCompaction(prompt: LanguageModelV3Prompt, summary: string) {
   const first = prompt.find((message) => message.role !== "system")
@@ -218,6 +259,9 @@ export interface AttachInput {
   readonly session?: {
     readonly compact: (sessionID: string) => Effect.Effect<unknown, unknown>
     readonly synthetic: (notice: Notice) => Effect.Effect<unknown, unknown>
+    // The OpenCode session's metadata, read and replaced whole, where a native chat keeps its Claude session ID
+    readonly metadata?: (sessionID: string) => Effect.Effect<Readonly<Record<string, unknown>> | undefined, unknown>
+    readonly setMetadata?: (sessionID: string, metadata: Record<string, unknown>) => Effect.Effect<unknown, unknown>
   }
 }
 
@@ -553,6 +597,28 @@ export function registry() {
       }),
     )
 
+    // Every native chat names its Claude session in the OpenCode session's metadata, merged into what is there, when it
+    // opens, forks or branches to another Claude session. A branch also lists every session the chat used before in
+    // `sessionIDs`, current last, so `opencode claude import` skips each of them, an imported terminal session too.
+    const recordClaudeSession = Effect.fn("ClaudeSessions.recordClaudeSession")(function* (
+      sessionID: string,
+      claudeSessionID: string,
+    ) {
+      const read = serving().input.session?.metadata
+      const write = serving().input.session?.setMetadata
+      if (!read || !write) return
+      const metadata = (yield* read(sessionID)) ?? {}
+      const current = metadata[NOTICE_KEY]
+      const own = typeof current === "object" && current !== null && !Array.isArray(current) ? current : {}
+      if ("sessionID" in own && own.sessionID === claudeSessionID) return
+      const listed = "sessionIDs" in own && Array.isArray(own.sessionIDs) ? own.sessionIDs : []
+      const earlier = [...listed, ...("sessionID" in own ? [own.sessionID] : [])].filter(
+        (id): id is string => typeof id === "string" && id !== claudeSessionID,
+      )
+      const used = earlier.length > 0 ? { sessionIDs: [...new Set(earlier), claudeSessionID] } : {}
+      yield* write(sessionID, { ...metadata, [NOTICE_KEY]: { ...own, sessionID: claudeSessionID, ...used } })
+    }, Effect.catch((error) => Effect.logWarning("claude-agent native session metadata", error)))
+
     const open = Effect.fn("ClaudeSessions.open")(function* (entry: Entry, request: Request) {
       const starting = !entry.process
       // A cancel can only land while waiting for ready, so a started process is always recorded and stopped.
@@ -634,6 +700,8 @@ export function registry() {
         }),
       )
       const process = opened.process
+      if (starting && request.native && request.sessionID)
+        yield* recordClaudeSession(request.sessionID, process.session.id)
       // Apply controls before sending input or releasing parked tool results.
       const switching = process.model !== request.model
       if (switching) {
@@ -962,6 +1030,8 @@ export function registry() {
       // A compaction OpenCode recorded before a restart waits in the record for the prompt that starts at it.
       if (!entry.compacted && entry.record?.compacted !== undefined)
         entry.compacted = { summary: entry.record.compacted, recorded: true }
+      // A fork's copied replies carry its source's IDs too; it forks from the source's record instead.
+      if (!entry.record && request.native && !request.sourceID) entry.record = importedRecord(request.prompt)
       yield* recordCompaction(entry, request, configDir)
       const decision = SyncDecision.decide(request.prompt, entry.record)
       const start = yield* Effect.gen(function* () {
