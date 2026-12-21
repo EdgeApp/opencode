@@ -6,6 +6,7 @@ import { Result } from "effect"
 import os from "node:os"
 import path from "node:path"
 import { ToolHooks } from "../tools/hooks.js"
+import { NativePermission } from "../tools/native-permission.js"
 import { ToolNames } from "../tools/names.js"
 import type { PendingTools } from "../tools/pending.js"
 import { ToolServer } from "../tools/server.js"
@@ -173,6 +174,8 @@ export async function session(input: {
   readonly resume?: string
   // Chat turns in native mode: Claude Code's own prompt, tools, settings, hooks, MCP servers and skills, as in a terminal
   readonly native?: Native
+  // Asks OpenCode for Claude Code's permission prompts and questions in native mode
+  readonly bridge?: NativePermission.Bridge
 }): Promise<Options> {
   const turn = {
     cwd: input.directory,
@@ -194,6 +197,9 @@ export async function session(input: {
         permissionMode: input.native.permissionMode,
         // The Agent SDK requires this for bypassPermissions.
         allowDangerouslySkipPermissions: input.native.permissionMode === "bypassPermissions" ? true : undefined,
+        // Every mode: bypass mode still asks for AskUserQuestion and ExitPlanMode, the others for what the account's
+        // own allow and deny rules leave to the user.
+        canUseTool: input.bridge && NativePermission.canUseTool(input.bridge),
         // Every chat is a transcript that `claude --resume` can open.
         persistSession: true,
       }
