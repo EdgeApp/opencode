@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod api;
 pub mod auth;
+pub mod claude;
 pub mod client;
 pub mod debug;
 pub mod default;
@@ -43,6 +44,7 @@ pub fn run(context: &Context, cli: &Cli) -> error::Result<()> {
         Command::Auth(args) => auth::run(context, args),
         Command::Mcp(args) => mcp::run(context, args),
         Command::Plugin(args) => plugin::run(context, args),
+        Command::Claude(args) => claude::run(context, args),
         Command::Models => models::run(context),
         Command::Stats(args) => stats::run(context, args),
         Command::Mini(args) => mini::run(context, args),

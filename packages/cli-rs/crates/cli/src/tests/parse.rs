@@ -300,6 +300,50 @@ fn aliases_and_values_match() {
 }
 
 #[test]
+fn claude_accounts_subcommands_parse() {
+    use crate::args::{ClaudeAccountsCommand, ClaudeCommand};
+    let accounts = |line: &[&str]| match command!(line, Command::Claude(args) => args.command) {
+        Some(ClaudeCommand::Accounts(command)) => command,
+        None => panic!("{line:?} parsed without a subcommand"),
+    };
+    assert!(matches!(command!(&["claude"], Command::Claude(args) => args.command), None));
+    assert_eq!(accounts(&["claude", "accounts"]), None);
+    assert_eq!(
+        accounts(&[
+            "claude",
+            "accounts",
+            "install",
+            "--base-port",
+            "7431",
+            "--root",
+            "/r",
+            "--only",
+            "/r/.claude-a",
+            "--only",
+            "/r/.claude-b",
+            "--binary",
+            "/bin/opencode",
+            "--permission-mode",
+            "default",
+            "--state-dir",
+            "/s",
+        ]),
+        Some(ClaudeAccountsCommand::Install)
+    );
+    assert_eq!(
+        accounts(&["claude", "accounts", "list", "--root", "/r", "--state-dir", "/s"]),
+        Some(ClaudeAccountsCommand::List)
+    );
+    assert_eq!(
+        accounts(&["claude", "accounts", "uninstall", "--root", "/r", "--only", "/r/.claude-a"]),
+        Some(ClaudeAccountsCommand::Uninstall)
+    );
+    assert!(error(&["claude", "accounts", "install", "--permission-mode", "yolo"]).contains("--permission-mode"));
+    assert!(error(&["claude", "accounts", "install", "--base-port", "0"]).contains("--base-port"));
+    assert!(error(&["claude", "accounts", "list", "--binary", "/b"]).contains("--binary"));
+}
+
+#[test]
 fn wizard_values_check_like_their_param() {
     let param = |path: &[&str], name: &str| {
         let spec = parse::find_path(path).pop().unwrap();
