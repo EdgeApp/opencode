@@ -50,8 +50,12 @@ export interface Request {
   readonly emit: (message: SDKMessage) => void
   // Chat turns on a native-harness provider
   readonly native?: ClaudeQueryOptions.Native
-  // The step for a turn Claude started on its own: the uuid of its first message. Nothing is written to Claude.
-  readonly claudeTurn?: string
+  // The turns Claude started on its own whose notices this step carries, by the uuid of each turn's first message, oldest
+  // first. Each is streamed into the step.
+  readonly claudeTurns?: readonly string[]
+  // The step also carries input that is not one of those notices, such as a prompt steered in after one. It is sent to
+  // Claude once its turns are streamed; without it, nothing is written to Claude.
+  readonly claudeTurnInput?: boolean
 }
 
 // What the compaction hook knows of the chat, enough to resume its Claude session when no process is live
@@ -67,7 +71,8 @@ export interface Notice {
 
 interface Compaction {
   readonly summary: string
-  readonly trigger: PostCompactHookInput["trigger"]
+  // Unknown for a mark read back from the session record
+  readonly trigger?: PostCompactHookInput["trigger"]
   // The compaction hook used the summary, so OpenCode's next history read starts at the compaction.
   recorded?: boolean
 }
@@ -113,6 +118,8 @@ interface Entry {
   readonly subagents: Set<string>
   // The Claude session the entry's record was forked from, for the next session log line
   forkFrom?: string
+  // The output budget of the chat's last turn, so a /compact that opens a process opens one its next turn can keep
+  maxOutputTokens?: number
 }
 
 // Claude Code wraps its compact summary in <summary> tags, sometimes after an <analysis> block and before a sign-off.
@@ -272,8 +279,10 @@ export function registry() {
     )
   }, Effect.uninterruptible)
 
-  // Background work Claude started (shells, monitors, wake-ups) keeps its process past the timer. The timer is armed
-  // again when that work ends.
+  // Background work Claude started (shells, monitors, wake-ups) or a turn Claude is running keeps its process past an
+  // early retirement (the process cap, a finished subagent); the timer is armed again when that work ends. A full idle
+  // period since the chat last ran stops the process whatever it still runs, so a shell that never exits (a dev
+  // server, `tail -f`) cannot keep it, and the location it holds, forever.
   const armIdle = Effect.fn("ClaudeSessions.armIdle")(function* (entry: Entry, delay = idleDelay(entry)) {
     if (entry.idle) yield* Fiber.interrupt(entry.idle)
     entry.idle = yield* Effect.sleep(delay).pipe(
@@ -281,7 +290,7 @@ export function registry() {
         entry.lock.withPermit(
           Effect.suspend(() => {
             const session = entry.process?.session
-            if (!session?.background && !session?.ownTurn) return stop(entry)
+            if (delay > 0 || (!session?.background && !session?.ownTurn)) return stop(entry)
             entry.retiring = undefined
             return Effect.void
           }),
@@ -398,6 +407,15 @@ export function registry() {
         if (entry.notices.length > MAX_NOTICES) entry.notices.shift()
         return
       }
+      if (
+        message.type === "stream_event" &&
+        message.parent_tool_use_id === null &&
+        message.event.type === "message_start"
+      ) {
+        // The model call starting now reads every notification so far, so Claude starts no turn of its own for them.
+        for (const item of takeNotices(entry)) if (item.tool_use_id) entry.shells.delete(item.tool_use_id)
+        return
+      }
       if (message.type !== "assistant" || message.parent_tool_use_id !== null) return
       for (const part of message.message.content) {
         if (part.type !== "tool_use") continue
@@ -433,15 +451,22 @@ export function registry() {
       )
     }
 
+    // The task notifications seen since Claude last called the model, forgotten here: a turn Claude starts on its own is
+    // labelled with them, and a model call inside a turn reads them, so none labels a later turn.
+    const takeNotices = (entry: Entry) => {
+      const notices = entry.notices
+      entry.notices = []
+      return notices
+    }
+
     // Claude started a turn of its own, for a finished background task or a wake-up. OpenCode admits a notice for it,
     // and the step it runs streams Claude's turn instead of sending a prompt.
     const claudeStarted = Effect.fn("ClaudeSessions.claudeStarted")(function* (
       entry: Entry,
       sessionID: string,
       first: SDKMessage & { readonly uuid: string },
+      notices: readonly SDKTaskNotificationMessage[],
     ) {
-      const notices = entry.notices
-      entry.notices = []
       // A finished background shell's notice wins, so its turn draws as OpenCode's own finished shell.
       const notice = notices.find((item) => item.tool_use_id && entry.shells.has(item.tool_use_id)) ?? notices[0]
       const command = notice?.tool_use_id ? entry.shells.get(notice.tool_use_id) : undefined
@@ -534,7 +559,10 @@ export function registry() {
                     if (!busy) runFork(backgroundDone(entry))
                   },
                   message: native ? (message) => observe(entry, message) : undefined,
-                  turn: native ? (first) => runFork(claudeStarted(entry, sessionID, first)) : undefined,
+                  // Taken as the turn opens, before its own model call clears them
+                  turn: native
+                    ? (first) => runFork(claudeStarted(entry, sessionID, first, takeNotices(entry)))
+                    : undefined,
                 },
                 request.native !== undefined,
               ),
@@ -628,14 +656,17 @@ export function registry() {
       })
       const live = yield* open(entry, request)
       const session = live.session
-      // Claude's own turn is already in its transcript; its step streams it. Without the process that ran it (a
-      // restart), the notice is sent as a prompt instead.
-      const claudeTurn =
-        request.claudeTurn !== undefined && session.hasTurn(request.claudeTurn) ? request.claudeTurn : undefined
+      // Claude's own turns are already in its transcript; their step streams them. Without the process that ran one (a
+      // restart), its notice is sent as a prompt instead.
+      const asked = request.claudeTurns ?? []
+      const claudeTurns = asked.filter((uuid) => session.hasTurn(uuid))
+      // Every new message is the notice of a turn streamed here, so Claude is sent nothing.
+      const noticesOnly = claudeTurns.length > 0 && claudeTurns.length === asked.length && !request.claudeTurnInput
 
-      const addsUserMessage = !continuation || content.length > 0
-      // The record's checkpoint for Claude's own turn is the turn's first Claude message.
-      const userID = (claudeTurn ?? (addsUserMessage ? crypto.randomUUID() : undefined)) as
+      const addsUserMessage = !noticesOnly && (!continuation || content.length > 0)
+      // The record's checkpoint for the input is the user message Claude received. Notices alone give Claude none: the
+      // first message of its own turn can be a stream event its transcript never holds, so no fork can start there.
+      const userID = (addsUserMessage ? crypto.randomUUID() : undefined) as
         | ReturnType<typeof crypto.randomUUID>
         | undefined
 
@@ -695,9 +726,17 @@ export function registry() {
       let started = false
       let parked = false
       const step = Effect.gen(function* () {
-        if (claudeTurn) {
+        for (const [index, uuid] of claudeTurns.entries()) {
           started = true
-          yield* attempt(() => session.readTurn(claudeTurn, emit))
+          // A step has one finish: only the last thing it streams ends it.
+          const last = noticesOnly && index === claudeTurns.length - 1
+          yield* attempt(() =>
+            session.readTurn(uuid, (message) => {
+              if (last || message.type !== "result") emit(message)
+            }),
+          )
+        }
+        if (noticesOnly) {
           completed = true
           live.waiting = undefined
           return
@@ -737,11 +776,13 @@ export function registry() {
               })
             : undefined
         const compactions = history ? entry.record?.compactions : undefined
+        const mark = entry.compacted?.recorded ? entry.compacted.summary : undefined
         entry.record = {
           claudeSessionID: session.id,
           history,
           interrupted: interrupted && !completed,
           ...(compactions ? { compactions } : {}),
+          ...(mark !== undefined ? { compacted: mark } : {}),
         }
         yield* records.set(request.sessionID, entry.record, request.connection?.CLAUDE_CONFIG_DIR)
       })
@@ -830,12 +871,7 @@ export function registry() {
       const group = checkpoint && Fingerprint.groups([checkpoint])[0]
       if (!group) return
       const claudeMessageID = yield* attempt(() => input.io.lastMessage(record.claudeSessionID, configDir))
-      const history = [...(record.history ?? []), { hash: group.hash, claudeMessageID }]
-      entry.record = {
-        claudeSessionID: record.claudeSessionID,
-        history,
-        compactions: [...(record.compactions ?? []), history.length - 1],
-      }
+      entry.record = SessionRecord.afterCompaction(record, { hash: group.hash, claudeMessageID })
       entry.compacted = undefined
       yield* records.set(request.sessionID, entry.record, configDir)
     })
@@ -859,6 +895,9 @@ export function registry() {
       if (entry.configDir !== configDir) entry.record = undefined
       entry.configDir = configDir
       if (!entry.record) entry.record = yield* records.get(request.sessionID, configDir)
+      // A compaction OpenCode recorded before a restart waits in the record for the prompt that starts at it.
+      if (!entry.compacted && entry.record?.compacted !== undefined)
+        entry.compacted = { summary: entry.record.compacted, recorded: true }
       // A fork's copied replies carry its source's IDs too; it forks from the source's record instead.
       if (!entry.record && request.native && !request.sourceID) entry.record = importedRecord(request.prompt)
       yield* recordCompaction(entry, request, configDir)
@@ -928,6 +967,7 @@ export function registry() {
       const request = { ...asked, connection }
       const entry = entryFor(request)
       entry.used = ++uses
+      if (request.sessionID) entry.maxOutputTokens = request.maxOutputTokens
       yield* entry.lock.withPermit(
         Effect.gen(function* () {
           if (entry.idle) {
@@ -942,12 +982,22 @@ export function registry() {
       )
     })
 
+    // Once OpenCode records a compaction, the mark waits in the session record too, so a restart before the next prompt
+    // still lines that prompt up with the compaction instead of starting a new Claude session.
+    const keepMark = Effect.fn("ClaudeSessions.keepMark")(function* (entry: Entry, sessionID: string, mark: Compaction) {
+      mark.recorded = true
+      if (!entry.record) return
+      entry.record = { ...entry.record, compacted: mark.summary }
+      yield* records.set(sessionID, entry.record, entry.configDir)
+    })
+
     // Claude's own compaction is already done, so its summary is recorded as it is. Otherwise /compact goes to the
     // chat's Claude process, resumed first when none is live, and the summary comes from its PostCompact hook.
     const compact = Effect.fn("ClaudeSessions.compact")(function* (asked: CompactRequest) {
-      const own = entries.get(asked.sessionID)?.compacted
-      if (own && !own.recorded) {
-        own.recorded = true
+      const existing = entries.get(asked.sessionID)
+      const own = existing?.compacted
+      if (existing && own && !own.recorded) {
+        yield* keepMark(existing, asked.sessionID, own)
         return own.summary
       }
       const connection = asked.connection && ClaudeQueryOptions.withoutDefaultFolder(asked.connection, input.io)
@@ -955,6 +1005,8 @@ export function registry() {
       const live = entry.process
       const request: Request = {
         ...asked,
+        // The chat's own output budget, so its next turn keeps a process this opens
+        maxOutputTokens: entry.maxOutputTokens,
         // A live process compacts on the model and effort the chat last used.
         model: live?.model ?? asked.model,
         effort: live ? live.effort : asked.effort,
@@ -979,6 +1031,10 @@ export function registry() {
           entry.configDir = configDir
           if (!entry.record) entry.record = yield* records.get(asked.sessionID, configDir)
           if (entry.process?.session.ended) yield* stop(entry)
+          // Without a Claude session to resume, /compact would open an empty one and replace the chat's (an imported
+          // chat's before its first prompt). Its first prompt resumes or starts one; compaction can follow.
+          if (!entry.record && !entry.process)
+            return yield* Effect.fail(new Error("This chat has no Claude Code session to compact yet. Send a message first."))
           const opened = yield* open(entry, request)
           const boundary = Promise.withResolvers<void>()
           entry.compacting = boundary
@@ -1001,7 +1057,7 @@ export function registry() {
           )
           const mark = entry.compacted as Compaction | undefined
           if (!mark) return yield* Effect.fail(new Error("Claude Code compacted the session without a summary"))
-          mark.recorded = true
+          yield* keepMark(entry, asked.sessionID, mark)
           yield* Effect.logInfo("claude-agent native compaction", {
             sessionID: asked.sessionID,
             claudeSessionID: opened.session.id,

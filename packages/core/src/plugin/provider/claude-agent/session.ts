@@ -85,42 +85,51 @@ export const register = Effect.fn("ClaudeSessionHooks.register")(function* (
       }),
     { providerID: ClaudeProvider.ID },
   )
-  // A native chat runs Claude Code with its own tools, so OpenCode offers none of its own. The step for a notice of a
-  // turn Claude started on its own streams that turn instead of sending a prompt.
+  // A native chat runs Claude Code with its own tools, so OpenCode offers none of its own. A step carrying notices of
+  // turns Claude started on its own streams those turns; any other new input (a prompt steered in with them) is sent
+  // after them.
   yield* ctx.session.hook(
     "context",
     (event) =>
       Effect.gen(function* () {
         if (!(yield* native)) return
         event.tools = {}
-        const turn = Schema.decodeUnknownOption(ClaudeTurn)(event.messages.at(-1)?.metadata)
-        if (Option.isSome(turn))
-          event.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION] = turn.value[ClaudeSessions.NOTICE_KEY].claudeTurn
+        const fresh = event.messages.slice(event.messages.findLastIndex((message) => message.role === "assistant") + 1)
+        const turns = fresh.flatMap((message) =>
+          Option.match(Schema.decodeUnknownOption(ClaudeTurn)(message.metadata), {
+            onNone: () => [],
+            onSome: (turn) => [turn[ClaudeSessions.NOTICE_KEY].claudeTurn],
+          }),
+        )
+        if (turns.length === 0) return
+        event.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION] = turns
+        if (turns.length < fresh.length) event.options[ClaudeAgentLanguageModel.CLAUDE_TURN_INPUT_OPTION] = true
       }),
     { providerID: ClaudeProvider.ID },
   )
   // Claude Code owns a native chat's context. A compaction records the one Claude made on its own, or sends /compact;
-  // either way the summary is Claude's and OpenCode makes no model request of its own.
-  yield* ctx.session.hook(
-    "compaction",
-    (event) =>
-      Effect.gen(function* () {
-        const settings = yield* native
-        if (!settings) return
-        // With several account folders, the chat's transcript is in the one its turns last ran in.
-        const connection = yield* ClaudeProvider.connection(ctx)
-        const folder = yield* ctx.storage.get(ClaudeAccounts.key(event.sessionID))
-        const summary = yield* sessions
-          .compact({
-            sessionID: event.sessionID,
-            model: event.model.id,
-            connection: typeof folder === "string" ? { ...connection, CLAUDE_CONFIG_DIR: folder } : connection,
-            native: settings,
-          })
-          .pipe(Effect.orDie)
-        event.result = { summary }
-      }),
-    { providerID: ClaudeProvider.ID },
+  // either way the summary is Claude's and OpenCode makes no model request of its own. The compaction agent can name
+  // another provider's model, so the chat's own model decides, not the compaction request's.
+  yield* ctx.session.hook("compaction", (event) =>
+    Effect.gen(function* () {
+      const chat = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(Effect.option)
+      const model = Option.getOrUndefined(chat)?.model ?? event.model
+      if (model.providerID !== ClaudeProvider.ID) return
+      const settings = yield* native
+      if (!settings) return
+      // With several account folders, the chat's transcript is in the one its turns last ran in.
+      const connection = yield* ClaudeProvider.connection(ctx)
+      const folder = yield* ctx.storage.get(ClaudeAccounts.key(event.sessionID))
+      const summary = yield* sessions
+        .compact({
+          sessionID: event.sessionID,
+          model: model.id,
+          connection: typeof folder === "string" ? { ...connection, CLAUDE_CONFIG_DIR: folder } : connection,
+          native: settings,
+        })
+        .pipe(Effect.orDie)
+      event.result = { summary }
+    }),
   )
   // Claude's transcript cannot be rewound, so undo is refused; a fork continues from an earlier message instead.
   yield* ctx.session.hook(

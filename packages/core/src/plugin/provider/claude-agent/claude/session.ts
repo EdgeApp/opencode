@@ -18,13 +18,18 @@ interface Turn {
 export interface Observer {
   // Called when the process starts or stops having background work Claude Code counts as activity.
   readonly background?: (busy: boolean) => void
-  // Native mode: every message Claude Code sends, before it is routed. Keep only what is needed.
+  // Native mode: every message Claude Code sends, after the turn it opens is reported and before it is routed. Keep
+  // only what is needed.
   readonly message?: (message: SDKMessage) => void
   // Native mode: Claude started a turn with no OpenCode prompt. Its messages wait for `readTurn`.
   readonly turn?: (first: SDKMessage & { readonly uuid: string }) => void
 }
 
 export type Interface = Awaited<ReturnType<typeof start>>
+
+// Finished turns of Claude's own kept for a step to stream. One whose notice never reaches a step (removed from
+// OpenCode's queue) goes once newer ones push past this.
+const MAX_UNREAD_TURNS = 8
 
 // Messages that open a turn Claude starts on its own. Status, hook, progress and background subagent messages do not.
 const opensTurn = (message: SDKMessage): message is SDKMessage & { readonly uuid: string } =>
@@ -75,13 +80,18 @@ export async function start(
   async function readAll() {
     try {
       for await (const message of session) {
-        if (native) observer.message?.(message)
         // With no turn open, only a top-level message starts one, Claude's own. Nothing else is kept between turns.
+        // The turn is reported before its first message is observed.
         if (native && !turn && opensTurn(message)) {
           turn = { drained: Promise.withResolvers<void>(), messages: [], finished: false, claude: message.uuid }
           claudeTurns.set(message.uuid, turn)
+          for (const [uuid, unread] of claudeTurns) {
+            if (claudeTurns.size <= MAX_UNREAD_TURNS) break
+            if (unread.finished) dropTurn(uuid)
+          }
           observer.turn?.(message)
         }
+        if (native) observer.message?.(message)
         if (turn) {
           turn.messages.push(message)
           turn.wake?.()
@@ -228,9 +238,11 @@ export async function start(
     get running() {
       return !!turn && !turn.finished
     },
-    // Claude is running a turn of its own, or has one no step has streamed yet.
+    // Claude is running a turn of its own that no step has finished streaming. A finished one waiting for its step only
+    // holds its messages, so it keeps the process from no retirement.
     get ownTurn() {
-      return claudeTurns.size > 0
+      for (const item of claudeTurns.values()) if (!item.finished) return true
+      return false
     },
     hasTurn: (uuid: string) => claudeTurns.has(uuid),
     begin,

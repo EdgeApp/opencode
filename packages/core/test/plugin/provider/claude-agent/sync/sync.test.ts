@@ -4,6 +4,7 @@ import { Fingerprint } from "@opencode/core/plugin/provider/claude-agent/sync/fi
 import { SyncDecision } from "@opencode/core/plugin/provider/claude-agent/sync/decide"
 import { CatchUp } from "@opencode/core/plugin/provider/claude-agent/sync/catch-up"
 import { Checkpoints } from "@opencode/core/plugin/provider/claude-agent/sync/checkpoints"
+import { SessionRecord } from "@opencode/core/plugin/provider/claude-agent/sync/record"
 
 const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string): LanguageModelV3Prompt[number] => ({
@@ -407,5 +408,45 @@ describe("history after Claude compacts", () => {
       kind: "continue",
       start: 5,
     })
+  })
+
+  test("a long-lived chat keeps only its last MAX_SEGMENTS segments, and forks still line up with the oldest kept", () => {
+    const max = SessionRecord.MAX_SEGMENTS
+    let saved: SessionRecord.Record = { claudeSessionID: "claude-a", history: ids(past, "s") }
+    const turns: LanguageModelV3Prompt[] = []
+    for (let n = 1; n <= max + 2; n++) {
+      const marker = checkpointMessage(`Summary ${n}`)
+      saved = SessionRecord.afterCompaction(saved, {
+        hash: Fingerprint.groups([marker])[0]!.hash,
+        claudeMessageID: `c${n}`,
+      })
+      const turn = [marker, user(`Turn ${n}`), assistant(`Reply ${n}`)]
+      saved = { ...saved, history: [...saved.history!, ...ids(turn, `t${n}`, [saved.history!.at(-1)!]).slice(1)] }
+      turns.push(turn)
+    }
+    // Each segment is its checkpoint and one turn; the record holds max of them, behind an empty segment 0.
+    expect(saved.history).toHaveLength(max * 3)
+    expect(saved.compactions).toEqual(Array.from({ length: max }, (_, index) => index * 3))
+    expect(SessionRecord.segments(saved)).toHaveLength(max + 1)
+    // The current segment continues.
+    expect(SyncDecision.decide([...turns.at(-1)!, user("Next")], saved)).toEqual({ kind: "continue", start: 3 })
+    // The oldest kept segment, which starts at a checkpoint group, still gives a fork point.
+    const oldest = max + 2 - max + 1
+    expect(SyncDecision.boundary([...turns[oldest - 1]!, user("Fork here")], saved)).toEqual({
+      messageID: `t${oldest}-2`,
+      start: 3,
+      history: saved.history!.slice(0, 3),
+      compactions: [0],
+    })
+    // A fork before it starts a fresh Claude session.
+    expect(SyncDecision.boundary([...turns[0]!, user("Fork here")], saved)).toBeUndefined()
+    expect(SyncDecision.boundary([...past, user("Fork here")], saved)).toBeUndefined()
+  })
+
+  test("a record under MAX_SEGMENTS keeps its whole history", () => {
+    const next = checkpointMessage("Later")
+    const grown = SessionRecord.afterCompaction(compacted, { hash: Fingerprint.groups([next])[0]!.hash })
+    expect(grown.history!.slice(0, compacted.history.length)).toEqual(compacted.history)
+    expect(grown.compactions).toEqual([4, compacted.history.length])
   })
 })

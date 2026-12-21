@@ -12,6 +12,8 @@ const Record = Schema.Struct({
   // Index in `history` of the checkpoint group each Claude compaction starts. A prompt OpenCode builds after a
   // compaction starts there, so it lines up with that segment of the history, not with the history from index 0.
   compactions: Schema.optional(Schema.Array(Schema.Number)),
+  // The summary of a Claude compaction OpenCode has recorded and no prompt has started at yet
+  compacted: Schema.optional(Schema.String),
 })
 export type Record = typeof Record.Type
 
@@ -49,6 +51,24 @@ export function current(record?: Record) {
   const start = record?.compactions?.at(-1)
   // A segment that starts at a checkpoint group is the user-group prefix, so the input after it does not fold into it.
   return { start: start ?? 0, history: record?.history?.slice(start ?? 0) ?? [], checkpoint: start !== undefined }
+}
+
+// Claude compactions a record keeps the history of, so each write of it stays bounded however long the chat lives
+export const MAX_SEGMENTS = 8
+
+// The record once a prompt starts at a compaction: its checkpoint group appended, starting a new segment. Past
+// MAX_SEGMENTS the oldest segments go. The first one kept starts at a checkpoint group, so it stays listed as a
+// compaction at 0, behind an empty segment 0. A fork before it starts a fresh Claude session from OpenCode's copy.
+export function afterCompaction(record: Record, checkpoint: Checkpoint): Record {
+  const history = [...(record.history ?? []), checkpoint]
+  const compactions = [...(record.compactions ?? []), history.length - 1]
+  const later = compactions.filter((start) => start > 0)
+  const cut = later.length >= MAX_SEGMENTS ? later[later.length - MAX_SEGMENTS]! : 0
+  return {
+    claudeSessionID: record.claudeSessionID,
+    history: history.slice(cut),
+    compactions: cut > 0 ? later.filter((start) => start >= cut).map((start) => start - cut) : compactions,
+  }
 }
 
 // Each Claude config folder has its own transcripts, so a chat keeps one record per folder.

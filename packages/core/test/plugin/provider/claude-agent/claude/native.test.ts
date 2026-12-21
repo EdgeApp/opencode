@@ -334,7 +334,7 @@ describe("Claude native processes", () => {
     }),
   )
 
-  it.effect("background work keeps a native process past its idle time, and the timer restarts when it ends", () =>
+  it.effect("background work keeps a native process past an early retirement, and the idle time restarts when it ends", () =>
     Effect.gen(function* () {
       const claude = FakeClaude.make([
         FakeClaude.expectStartup(),
@@ -347,12 +347,37 @@ describe("Claude native processes", () => {
       const state = isClosed(run)
       yield* Effect.promise(() => run.send(backgroundTasks([{ id: "watch", ambient: true }, { id: "sleep" }])))
       yield* settle
-      yield* TestClock.adjust(7 * DAY)
+      // Retired early, as a finished subagent is, the process keeps running its background work.
+      yield* test.sessions.retire("session-a")
       yield* settle
       expect(state.closed).toBe(false)
 
       // Only an ambient watcher is left, which is not activity: the whole idle time starts again.
       yield* Effect.promise(() => run.send(backgroundTasks([{ id: "watch", ambient: true }])))
+      yield* settle
+      yield* TestClock.adjust(7 * DAY - 1)
+      yield* settle
+      expect(state.closed).toBe(false)
+      yield* TestClock.adjust(1)
+      yield* Effect.promise(() => run.closed)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("a full idle period stops a native process whatever background work it still runs", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup(),
+        FakeClaude.expectTurn(),
+        FakeClaude.expectInterrupt(),
+      ])
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE)
+      yield* TestSessions.reply(test.model, first)
+      const run = claude.runs[0]!
+      const state = isClosed(run)
+      // A shell that never exits, such as a dev server
+      yield* Effect.promise(() => run.send(backgroundTasks([{ id: "server" }])))
       yield* settle
       yield* TestClock.adjust(7 * DAY - 1)
       yield* settle

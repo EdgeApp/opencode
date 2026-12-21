@@ -72,10 +72,15 @@ const turn = Effect.fn(function* (model: LanguageModelV3, messages: readonly Mes
 })
 
 // The model as OpenCode's adapter calls it, keeping each V3 prompt. With `claudeTurn` set, as the native context hook
-// leaves it for the step of a turn Claude started on its own. Core's adapter keeps the first model a test resolves, so
-// each test streams every turn through one spy.
-function spy(model: ClaudeAgentLanguageModel.Model) {
-  const state: { prompts: LanguageModelV3Prompt[]; claudeTurn?: string; model: LanguageModelV3 } = {
+// leaves it for the step of a turn Claude started on its own, and `claudeTurnInput` when a prompt was steered in after
+// its notice. Core's adapter keeps the first model a test resolves, so each test streams every turn through one spy.
+function spy(model: Pick<ClaudeAgentLanguageModel.Model, keyof LanguageModelV3>) {
+  const state: {
+    prompts: LanguageModelV3Prompt[]
+    claudeTurn?: string
+    claudeTurnInput?: boolean
+    model: LanguageModelV3
+  } = {
     prompts: [],
     model: {
       specificationVersion: model.specificationVersion,
@@ -86,7 +91,9 @@ function spy(model: ClaudeAgentLanguageModel.Model) {
       doStream: (options: LanguageModelV3CallOptions) => {
         state.prompts.push(options.prompt)
         const claudeTurn = state.claudeTurn
+        const claudeTurnInput = state.claudeTurnInput
         state.claudeTurn = undefined
+        state.claudeTurnInput = undefined
         if (!claudeTurn) return model.doStream(options)
         return model.doStream({
           ...options,
@@ -94,7 +101,8 @@ function spy(model: ClaudeAgentLanguageModel.Model) {
             ...options.providerOptions,
             "claude-agent": {
               ...options.providerOptions?.["claude-agent"],
-              [ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]: claudeTurn,
+              [ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]: [claudeTurn],
+              ...(claudeTurnInput ? { [ClaudeAgentLanguageModel.CLAUDE_TURN_INPUT_OPTION]: true } : {}),
             },
           },
         })
@@ -450,6 +458,67 @@ describe("compaction in native mode", () => {
     }),
   )
 
+  it.effect("a compaction OpenCode recorded survives a restart, so the next prompt continues the same Claude session", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING }),
+        compactStep(),
+        FakeClaude.expectInterrupt(),
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 2 }),
+        FakeClaude.expectInterrupt(),
+      ])
+      const storage = TestSessions.storage()
+      const first = yield* TestSessions.start(claude, storage, NATIVE)
+      // Core's adapter keeps the first model, so the spy forwards to whichever server is running.
+      let target = first.model
+      const model = spy({
+        ...first.model,
+        doGenerate: (options) => target.doGenerate(options),
+        doStream: (options) => target.doStream(options),
+      })
+      yield* turn(model.model, [user(REMEMBER!)])
+      const before = yield* record(storage)
+      const summary = yield* first.sessions.compact({ sessionID: "session-a", model: "haiku", native })
+      expect((yield* record(storage)).compacted).toBe(summary)
+      yield* first.registry.close()
+
+      // OpenCode restarts before the next prompt.
+      const second = yield* TestSessions.start(claude, storage, NATIVE)
+      target = second.model
+      const recall = yield* turn(model.model, [...checkpoint(summary), user(RECALL!)])
+      expect(said(recall)).toContain("LANTERN")
+      expect(claude.runs).toHaveLength(2)
+      expect(claude.runs[1]!.args).toContain(`--resume=${before.claudeSessionID}`)
+      const after = yield* record(storage)
+      expect(after.claudeSessionID).toBe(before.claudeSessionID)
+      expect(after.compactions).toEqual([2])
+      expect(after.compacted).toBeUndefined()
+      yield* second.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("/compact for a chat with no Claude session yet is refused and opens nothing", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([])
+      const written: unknown[] = []
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, {
+        ...operations().session,
+        metadata: () => Effect.succeed({ "claude-agent": { sessionID: "imported-claude-session" } }),
+        setMetadata: (_, metadata) => Effect.sync(() => void written.push(metadata)),
+      })
+      const error = yield* test.sessions.compact({ sessionID: "session-a", model: "haiku", native }).pipe(Effect.flip)
+      expect(error.message).toContain("no Claude Code session to compact")
+      expect(claude.runs).toHaveLength(0)
+      // The imported chat keeps naming its Claude session.
+      expect(written).toEqual([])
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
   it.effect("/compact with no live process resumes the chat's Claude session first", () =>
     Effect.gen(function* () {
       const claude = FakeClaude.make([
@@ -526,7 +595,11 @@ describe("turns Claude starts on its own in native mode", () => {
       expect(SyncDecision.decide(model.prompts[1]!, before).kind).toBe("continue")
       const after = yield* record(test.storage)
       expect(after.claudeSessionID).toBe(before.claudeSessionID)
-      expect(after.history!.at(-2)!.claudeMessageID).toBe(ownFirst.uuid)
+      // The notice gave Claude no message, so no fork starts at it; Claude's reply to it is the next fork point.
+      expect(after.history!.at(-2)!.claudeMessageID).toBeUndefined()
+      expect(after.history!.at(-1)!.claudeMessageID).toBe(
+        ownTurn.findLast((message) => message.type === "assistant").uuid,
+      )
 
       history.push(...reply(own), user(RECALL!))
       yield* turn(model.model, history)
@@ -614,6 +687,63 @@ describe("turns Claude starts on its own in native mode", () => {
           yield* test.registry.close()
         }),
     )
+
+  it.effect("a prompt steered in after a notice streams Claude's turn, then goes to Claude in the same step", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 3 }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 2 }),
+        FakeClaude.expectInterrupt(),
+      ])
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      const model = spy(test.model)
+      const started = yield* turn(model.model, [user(BACKGROUND!)])
+      const notice = yield* Effect.promise(() => ops.noticed)
+      model.claudeTurn = ownFirst.uuid
+      model.claudeTurnInput = true
+      const step = yield* turn(model.model, [user(BACKGROUND!), ...reply(started), user(notice.text), user(RECALL!)])
+      // Claude's own reply, then its answer to the prompt, in one step
+      expect(said(step).startsWith(ownText)).toBe(true)
+      expect(said(step).slice(ownText.length)).toContain("LANTERN")
+      const run = claude.runs[0]!
+      expect(userMessages(run)).toHaveLength(2)
+      expect(userMessages(run).at(-1).message.content).toContainEqual({ type: "text", text: RECALL })
+      // The input's checkpoint is the user message Claude received.
+      const after = yield* record(test.storage)
+      expect(after.history!.at(-2)!.claudeMessageID).toBe(userMessages(run).at(-1).uuid)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("a notification a model call inside OpenCode's turn read never labels a later turn of Claude's own", () =>
+    Effect.gen(function* () {
+      // The shell finishes before the turn's second model call, which reads its notification.
+      const earlier = backgroundTurn.slice(0, firstResult).filter((message) => message !== notification)
+      const at = earlier.findLastIndex(
+        (message) => message.type === "stream_event" && message.event.type === "message_start",
+      )
+      const background = FakeClaude.expectTurn({ recording: RECORDING, index: 3 })
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        {
+          ...background,
+          replies: [...earlier.slice(0, at), notification, ...earlier.slice(at), ...backgroundTurn.slice(firstResult)],
+        },
+        FakeClaude.expectInterrupt(),
+      ])
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      yield* turn(spy(test.model).model, [user(BACKGROUND!)])
+      const notice = yield* Effect.promise(() => ops.noticed)
+      expect(notice.description).not.toBe("sleep 3 && echo done")
+      expect(notice.text).not.toBe(notification.summary)
+      expect(notice.metadata).toEqual({ [ClaudeSessions.NOTICE_KEY]: { claudeTurn: ownFirst.uuid } })
+      yield* test.registry.close()
+    }),
+  )
 
   it.effect("a prompt sent while Claude runs a turn of its own waits for it and gets its own reply", () =>
     Effect.gen(function* () {
@@ -725,7 +855,9 @@ describe("turns Claude starts on its own in native mode", () => {
       for (const message of ownTurn) await run.send({ ...message, session_id: sessionID })
       await settle()
       expect(turns).toEqual([ownFirst.uuid])
-      expect(session.ownTurn).toBe(true)
+      // Finished, it holds the process no longer, but stays for its step.
+      expect(session.ownTurn).toBe(false)
+      expect(session.hasTurn(ownFirst.uuid)).toBe(true)
       const streamed: SDKMessage[] = []
       await session.readTurn(ownFirst.uuid, (message) => streamed.push(message))
       expect(streamed.at(-1)).toMatchObject({ type: "result" })

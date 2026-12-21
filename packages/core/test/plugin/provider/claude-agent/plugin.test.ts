@@ -7,6 +7,7 @@ import { Bus } from "@opencode/core/bus"
 import type { ClaudeIO } from "@opencode/core/plugin/provider/claude-agent/claude/io"
 import { ClaudeAccounts } from "@opencode/core/plugin/provider/claude-agent/claude/accounts"
 import { ClaudeSessions } from "@opencode/core/plugin/provider/claude-agent/claude/sessions"
+import { SessionRecord } from "@opencode/core/plugin/provider/claude-agent/sync/record"
 import { ClaudeAgentLanguageModel } from "@opencode/core/plugin/provider/claude-agent/language-model/claude-agent-language-model"
 import { ClaudeSessionHooks } from "@opencode/core/plugin/provider/claude-agent/session"
 import { RequestKind } from "@opencode/core/plugin/provider/claude-agent/language-model/request-kind"
@@ -797,7 +798,8 @@ describe("ClaudeAgentPlugin session hooks", () => {
         ...Message.make({ role: "user", content: "Background command finished" }),
         metadata: { [ClaudeSessions.NOTICE_KEY]: { claudeTurn: "turn-uuid" }, source: "shell" },
       }
-      const messages = [Message.make({ role: "user", content: "Start it" }), notice]
+      const reply = Message.make({ role: "assistant", content: "Started." })
+      const messages = [Message.make({ role: "user", content: "Start it" }), reply, notice]
       const opencode = yield* hooks.trigger("session", "context", { ...hookEvent(session.id), messages })
       expect(opencode.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]).toBeUndefined()
       yield* providers.transform((editor) => {
@@ -806,11 +808,20 @@ describe("ClaudeAgentPlugin session hooks", () => {
         })
       })
       const native = yield* hooks.trigger("session", "context", { ...hookEvent(session.id), messages })
-      expect(native.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]).toBe("turn-uuid")
-      // A prompt after the notice is sent as usual.
+      expect(native.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]).toEqual(["turn-uuid"])
+      expect(native.options[ClaudeAgentLanguageModel.CLAUDE_TURN_INPUT_OPTION]).toBeUndefined()
+      // Several notices and a prompt steered in after them, taken in one step: every turn streams, then the prompt goes.
+      const second = { ...notice, metadata: { [ClaudeSessions.NOTICE_KEY]: { claudeTurn: "turn-2" } } }
+      const steered = yield* hooks.trigger("session", "context", {
+        ...hookEvent(session.id),
+        messages: [...messages, second, Message.make({ role: "user", content: "And then?" })],
+      })
+      expect(steered.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]).toEqual(["turn-uuid", "turn-2"])
+      expect(steered.options[ClaudeAgentLanguageModel.CLAUDE_TURN_INPUT_OPTION]).toBe(true)
+      // A notice an earlier reply already answered streams nothing.
       const later = yield* hooks.trigger("session", "context", {
         ...hookEvent(session.id),
-        messages: [...messages, Message.make({ role: "user", content: "And then?" })],
+        messages: [...messages, reply, Message.make({ role: "user", content: "And then?" })],
       })
       expect(later.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]).toBeUndefined()
     }),
@@ -870,7 +881,14 @@ describe("ClaudeAgentPlugin session hooks", () => {
           provider.settings = { harness: "native", configDir: folders }
         })
       })
-      const native = yield* hooks.trigger("session", "compaction", { ...hookEvent(session.id) })
+      // The chat's Claude session, which /compact resumes
+      const claudeSessionID = crypto.randomUUID()
+      yield* SessionRecord.make(yield* storage).set(session.id, { claudeSessionID, history: [] }, folders[1])
+      // The compaction agent names another provider's model; the chat's own model makes it Claude's compaction.
+      const sessions = yield* Session.Service
+      yield* sessions.switchModel({ sessionID: session.id, model: haiku })
+      const other = Model.Ref.make({ providerID: Provider.ID.anthropic, id: Model.ID.make("claude-sonnet-5-5") })
+      const native = yield* hooks.trigger("session", "compaction", { ...hookEvent(session.id), model: other })
       const summary = FakeClaude.expectTurn({ recording: "native-compact", index: 1 }).replies.find(
         (message) => message.request?.subtype === "hook_callback",
       ).request.input.compact_summary
@@ -882,6 +900,13 @@ describe("ClaudeAgentPlugin session hooks", () => {
         "/compact",
       ])
       expect(chat.env.CLAUDE_CONFIG_DIR).toBe(folders[1])
+      expect(chat.args).toContain(`--resume=${claudeSessionID}`)
+      // Another provider's chat is OpenCode's to compact, whatever model the compaction agent names.
+      const plain = yield* sessions.create({
+        location: { directory: (yield* Location.Service).directory },
+        model: other,
+      })
+      expect((yield* hooks.trigger("session", "compaction", { ...hookEvent(plain.id) })).result).toBeUndefined()
       yield* registry.close()
       claude.check()
     }),
