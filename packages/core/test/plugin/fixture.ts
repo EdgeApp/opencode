@@ -47,6 +47,7 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Permission } from "@opencode/core/permission"
+import { PermissionSaved } from "@opencode/core/permission/saved"
 import { Reference } from "@opencode/core/reference"
 import { Rpc } from "@opencode/core/rpc"
 import { Skill } from "@opencode/core/skill"
@@ -162,6 +163,7 @@ export const makePluginTestLayer = (
       PersistentPty.node,
       LocationServiceMap.node,
       Permission.node,
+      PermissionSaved.node,
       PluginHooks.node,
       PushList.node,
       PushSender.node,

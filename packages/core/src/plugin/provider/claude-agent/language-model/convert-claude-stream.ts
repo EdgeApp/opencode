@@ -6,6 +6,8 @@ import { AIError } from "@opencode/ai/effect"
 import { Provider } from "@opencode/schema/provider"
 import { ClaudeNative } from "@opencode/util/claude-native"
 import { ClaudeUsage } from "./usage.js"
+import { NativePermission } from "../tools/native-permission.js"
+import { NativeQuestion } from "../tools/native-question.js"
 import { ToolNames } from "../tools/names.js"
 import { ClaudeAgentError } from "./claude-agent-error.js"
 
@@ -19,14 +21,40 @@ export function make(tools: readonly LanguageModelV3FunctionTool[], native = fal
   const nativeCalls = new Map<string, string>()
   let messageID = ""
   let calledTools = false
+  // The user plainly rejected one of Claude's prompts or dismissed a question this turn.
+  let stopped = false
   let metadata: Record<string, { sessionID: string; messageID: string }> | undefined
   // Plugins read plan usage from step metadata instead of polling Anthropic for it.
   let rateLimit: SDKRateLimitInfo | undefined
+  // How the user answered a native call that stopped the turn, if they did
+  const settled = (id: string, toolName: string) => {
+    const answer =
+      toolName === "question" && NativeQuestion.wasDismissed(id)
+        ? "dismissed"
+        : NativePermission.wasRejected(id)
+          ? "rejected"
+          : undefined
+    if (answer) stopped = true
+    return answer
+  }
   const finishMetadata = () => (rateLimit ? { [Provider.ID.claudeAgent]: { rateLimit } } : undefined)
 
   return (message: SDKMessage): LanguageModelV3StreamPart[] => {
     const parts: LanguageModelV3StreamPart[] = []
-    const error = failure(message)
+    // A rejection or dismissal interrupts Claude's turn, which can end without a result for that call.
+    if (message.type === "result") {
+      for (const [id, toolName] of nativeCalls) {
+        const answer = settled(id, toolName)
+        if (!answer) continue
+        nativeCalls.delete(id)
+        if (answer === "dismissed") parts.push(dismissal(id))
+      }
+    }
+    // A turn the user stopped by rejecting a prompt or dismissing a question ends as Claude ended it, not as a failure.
+    const error =
+      stopped && message.type === "result" && message.subtype === "error_during_execution"
+        ? undefined
+        : failure(message)
     // A spent plan is typed, so clients read the failure's kind and its reset from the error instead of its text.
     // Quota failures are never retried, which matters because the wait can be days.
     if (error?.limited)
@@ -169,6 +197,11 @@ export function make(tools: readonly LanguageModelV3FunctionTool[], native = fal
         const toolName = nativeCalls.get(block.tool_use_id)
         if (!toolName) continue
         nativeCalls.delete(block.tool_use_id)
+        // A plainly dismissed question settles as OpenCode's own does, whatever Claude wrote for it.
+        if (settled(block.tool_use_id, toolName) === "dismissed") {
+          parts.push(dismissal(block.tool_use_id))
+          continue
+        }
         parts.push({
           type: "tool-result",
           toolCallId: block.tool_use_id,
@@ -194,6 +227,14 @@ export function make(tools: readonly LanguageModelV3FunctionTool[], native = fal
     return parts
   }
 }
+
+const dismissal = (toolCallId: string): LanguageModelV3StreamPart => ({
+  type: "tool-result",
+  toolCallId,
+  toolName: "question",
+  result: { type: "error", value: NativeQuestion.DISMISSED },
+  isError: true,
+})
 
 type ToolResultBlock = Extract<
   Exclude<SDKUserMessage["message"]["content"], string>[number],

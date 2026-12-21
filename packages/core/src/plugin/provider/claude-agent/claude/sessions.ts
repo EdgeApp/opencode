@@ -18,6 +18,7 @@ import { Checkpoints } from "../sync/checkpoints.js"
 import { SyncDecision } from "../sync/decide.js"
 import { CatchUp } from "../sync/catch-up.js"
 import { ConvertToClaudeMessage } from "../language-model/convert-to-claude-message.js"
+import type { NativePermission } from "../tools/native-permission.js"
 import { PendingTools } from "../tools/pending.js"
 import { ToolNames } from "../tools/names.js"
 import { ToolResult } from "../tools/result.js"
@@ -73,6 +74,17 @@ interface Entry {
   retiring?: boolean
 }
 
+export interface AttachInput {
+  readonly io: ClaudeIO.Interface
+  readonly status: ClaudeStatus.Interface
+  readonly storage: SessionRecord.Storage
+  readonly directory: string
+  // Keeps the location loaded while it has a live native process, as an open terminal does.
+  readonly retain?: Effect.Effect<void, never, Scope.Scope>
+  // OpenCode's permission check and form service, which native chats ask Claude Code's prompts and questions with
+  readonly ask?: Pick<NativePermission.Bridge, "assert" | "forms">
+}
+
 export interface Interface {
   readonly run: (request: Request) => Effect.Effect<void, Error>
   // OpenCode stopped running the session, so a turn still waiting for tool results will not get them.
@@ -97,8 +109,17 @@ const toError = (error: unknown) => (error instanceof Error ? error : new Error(
 const attempt = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: toError })
 const attemptSync = <A>(run: () => A) => Effect.try({ try: run, catch: toError })
 
+// One plugin load's view of a location: its inputs and the services its effects run with
+interface Host {
+  readonly input: AttachInput
+  readonly context: Effect.Success<ReturnType<typeof Effect.context<never>>>
+}
+
 export function registry() {
   const entries = new Map<string, Entry>()
+  // The load serving each location now. A native process outlives the load that opened it (a reload hands it on within
+  // HANDOVER_MS), so its callbacks reach the location's current load, never the closed one that opened it.
+  const hosts = new Map<string, Host>()
   // Side calls share startup/draining with chat, but are tracked only until their request ends.
   const temporary = new Set<Entry>()
   let owners = 0
@@ -177,16 +198,34 @@ export function registry() {
     yield* closeEntries()
   })
 
-  const attach = Effect.fn("ClaudeSessions.attach")(function* (input: {
-    readonly io: ClaudeIO.Interface
-    readonly status: ClaudeStatus.Interface
-    readonly storage: SessionRecord.Storage
-    readonly directory: string
-    // Keeps the location loaded while it has a live native process, as an open terminal does.
-    readonly retain?: Effect.Effect<void, never, Scope.Scope>
-  }) {
+  const attach = Effect.fn("ClaudeSessions.attach")(function* (input: AttachInput) {
     const scope = yield* Effect.scope
-    const runFork = Effect.runForkWith(yield* Effect.context<never>())
+    const own: Host = { input, context: yield* Effect.context<never>() }
+    hosts.set(input.directory, own)
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (hosts.get(input.directory) === own) hosts.delete(input.directory)
+      }),
+    )
+    const serving = () => hosts.get(input.directory) ?? own
+    const runFork = <A, E>(effect: Effect.Effect<A, E>) => Effect.runForkWith(serving().context)(effect)
+    const ask = input.ask
+    // The callback lives as long as the Claude process, so it outlasts the request that started it, and the plugin load
+    // too: each ask reads the permission and form services of the load serving the location then.
+    const bridge = (request: Request): NativePermission.Bridge | undefined =>
+      request.native && request.sessionID && ask
+        ? {
+            sessionID: request.sessionID,
+            directory: input.directory,
+            get assert() {
+              return (serving().input.ask ?? ask).assert
+            },
+            get forms() {
+              return (serving().input.ask ?? ask).forms
+            },
+            run: (effect, signal) => Effect.runPromiseWith(serving().context)(effect, { signal }),
+          }
+        : undefined
     const records = SessionRecord.make(input.storage)
     let retained = 0
     let hold: Scope.Closeable | undefined
@@ -273,6 +312,7 @@ export function registry() {
                   persist: request.sessionID !== undefined,
                   resume: entry.record?.claudeSessionID,
                   native: request.native,
+                  bridge: bridge(request),
                 }),
                 (busy) => {
                   if (!busy) runFork(backgroundDone(entry))
