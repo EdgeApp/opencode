@@ -430,37 +430,45 @@ pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
                     "Plugin directory to write opencode-plugin.d.ts and psychoscript.d.ts into; omit to print to stdout",
                 ))]),
         ]),
-        Spec::new("claude", "Serve Claude Code accounts through OpenCode").commands(&[Spec::new(
-            "accounts",
-            "Manage one background OpenCode server per Claude account folder",
-        )
-        .commands(&[
-            Spec::new("install", "Install or update a server for each logged-in Claude account folder").params(&[
-                Param::Flag(
-                    int("base-port", "Lowest port a new account folder gets")
-                        .check(Check::Between(1, 65_535))
-                        .count(Count::Default(Default::Int(7421))),
-                ),
-                CLAUDE_ROOT,
-                CLAUDE_STATE_DIR,
-                CLAUDE_ONLY,
-                Param::Flag(string("binary", "OpenCode executable the servers run (default: this CLI)")),
-                Param::Flag(
-                    choice(
-                        "permission-mode",
-                        "Claude Code permission mode for the servers' sessions",
-                        CLAUDE_PERMISSION_MODES,
-                    )
-                    .count(Count::Default(Default::Text("bypassPermissions"))),
-                ),
+        Spec::new("claude", "Serve Claude Code accounts through OpenCode").commands(&[
+            Spec::new("accounts", "Manage one background OpenCode server per Claude account folder").commands(&[
+                Spec::new("install", "Install or update a server for each logged-in Claude account folder").params(&[
+                    Param::Flag(
+                        int("base-port", "Lowest port a new account folder gets")
+                            .check(Check::Between(1, 65_535))
+                            .count(Count::Default(Default::Int(7421))),
+                    ),
+                    CLAUDE_ROOT,
+                    CLAUDE_STATE_DIR,
+                    CLAUDE_ONLY,
+                    Param::Flag(string("binary", "OpenCode executable the servers run (default: this CLI)")),
+                    Param::Flag(
+                        choice(
+                            "permission-mode",
+                            "Claude Code permission mode for the servers' sessions",
+                            CLAUDE_PERMISSION_MODES,
+                        )
+                        .count(Count::Default(Default::Text("bypassPermissions"))),
+                    ),
+                ]),
+                Spec::new("list", "List Claude account folders and their servers")
+                    .params(&[CLAUDE_ROOT, CLAUDE_STATE_DIR]),
+                Spec::new("uninstall", "Stop and remove the account servers, keeping their data").params(&[
+                    CLAUDE_ROOT,
+                    CLAUDE_STATE_DIR,
+                    CLAUDE_ONLY,
+                ]),
             ]),
-            Spec::new("list", "List Claude account folders and their servers").params(&[CLAUDE_ROOT, CLAUDE_STATE_DIR]),
-            Spec::new("uninstall", "Stop and remove the account servers, keeping their data").params(&[
-                CLAUDE_ROOT,
-                CLAUDE_STATE_DIR,
-                CLAUDE_ONLY,
-            ]),
-        ])]),
+            Spec::new("import", "Import terminal Claude Code sessions into the account's OpenCode server")
+                .globals(&[SERVER])
+                .params(&[
+                    Param::Flag(string("config-dir", "Claude account folder (default: CLAUDE_CONFIG_DIR, else ~/.claude)")),
+                    Param::Flag(string("project", "Only sessions whose working directory is inside this path")),
+                    Param::Flag(string("since", "Only sessions changed on or after this date")),
+                    Param::Flag(string("model", "claude-agent model the imported chats use (default: the server's)")),
+                    CLAUDE_STATE_DIR,
+                ]),
+        ]),
         Spec::new("models", "List all available models").globals(SERVER_FLAGS),
         Spec::new("stats", "Show shareable usage statistics").globals(SERVER_FLAGS).params(&[
             Param::Flag(int("days", "Show the last N days; 0 means today").check(Check::AtLeast(0))),
@@ -864,7 +872,7 @@ pub enum PluginCommand {
     Types { dir: Option<String> },
 }
 
-/// `claude accounts` runs the TypeScript CLI with the process arguments, which parses them again.
+/// `claude accounts` and `claude import` run the TypeScript CLI with the process arguments, which parses them again.
 #[derive(Debug)]
 pub struct ClaudeArgs {
     pub command: Option<ClaudeCommand>,
@@ -873,6 +881,7 @@ pub struct ClaudeArgs {
 #[derive(Debug)]
 pub enum ClaudeCommand {
     Accounts(Option<ClaudeAccountsCommand>),
+    Import,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1172,6 +1181,7 @@ fn command(path: &[&str], v: &mut Values) -> Option<Command> {
                 ["accounts"] => Some(ClaudeCommand::Accounts(None)),
                 ["accounts", "install"] => Some(ClaudeCommand::Accounts(Some(ClaudeAccountsCommand::Install))),
                 ["accounts", "list"] => Some(ClaudeCommand::Accounts(Some(ClaudeAccountsCommand::List))),
+                ["import"] => Some(ClaudeCommand::Import),
                 _ => Some(ClaudeCommand::Accounts(Some(ClaudeAccountsCommand::Uninstall))),
             },
         }),
