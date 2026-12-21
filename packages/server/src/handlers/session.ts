@@ -31,6 +31,7 @@ import {
   MessageNotFoundError,
   ServiceUnavailableError,
   SessionBusyError,
+  SessionRevertRefusedError,
   SkillNotFoundError,
 } from "@opencode/protocol/errors"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -522,6 +523,10 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 Effect.catchTag("Session.NotFoundError", missingSession),
                 Effect.catchTag("Session.MessageNotFoundError", missingMessage),
                 Effect.catchTag("Session.BusyError", busySession),
+                Effect.catchTag(
+                  "Session.RevertRefusedError",
+                  (error) => new SessionRevertRefusedError({ sessionID: error.sessionID, message: error.message }),
+                ),
                 Effect.catchTag("Snapshot.Error", failedSnapshot("stage session revert", ctx.params.sessionID)),
                 locationErrors,
               ),

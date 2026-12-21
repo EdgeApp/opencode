@@ -3787,6 +3787,14 @@ export type SessionBusyError = {
 export const isSessionBusyError = (value: unknown): value is SessionBusyError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionBusyError"
 
+export type SessionRevertRefusedError = {
+  readonly _tag: "SessionRevertRefusedError"
+  readonly sessionID: string
+  readonly message: string
+}
+export const isSessionRevertRefusedError = (value: unknown): value is SessionRevertRefusedError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionRevertRefusedError"
+
 export type UnknownError = {
   readonly _tag: "UnknownError"
   readonly message: string

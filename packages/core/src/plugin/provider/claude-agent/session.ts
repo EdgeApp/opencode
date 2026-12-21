@@ -3,10 +3,19 @@ export * as ClaudeSessionHooks from "./session.js"
 import { AssistantMessage, ToolMessage } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionRequest, SessionRequestMessage } from "@opencode/plugin/effect/session"
-import { Effect, Option, Schema } from "effect"
+import { Effect, Option, Result, Schema } from "effect"
 import { Config } from "../../../config.js"
+import { ClaudeAccounts } from "./claude/accounts.js"
+import { ClaudeQueryOptions } from "./claude/query-options.js"
+import { ClaudeSessions } from "./claude/sessions.js"
+import { ClaudeAgentLanguageModel } from "./language-model/claude-agent-language-model.js"
 import { RequestKind } from "./language-model/request-kind.js"
 import { ClaudeProvider } from "./provider.js"
+
+export const REVERT_REFUSAL = "Undo is off for Claude Code sessions. Fork the chat at an earlier message instead."
+
+// The turn Claude started on its own that a notice was admitted for
+const ClaudeTurn = Schema.Struct({ [ClaudeSessions.NOTICE_KEY]: Schema.Struct({ claudeTurn: Schema.String }) })
 
 // OpenCode records stopped tools (including a plain permission rejection) with this structured error.
 const isAborted = Schema.is(Schema.Struct({ error: Schema.Struct({ type: Schema.Literal("aborted") }) }))
@@ -24,7 +33,17 @@ const flagToolError = (part: ToolResultPart): ToolResultPart => {
   return { ...part, providerMetadata: { ...part.providerMetadata, [ClaudeProvider.ID]: flags } }
 }
 
-export const register = Effect.fn("ClaudeSessionHooks.register")(function* (ctx: Context) {
+export const register = Effect.fn("ClaudeSessionHooks.register")(function* (
+  ctx: Context,
+  sessions: Pick<ClaudeSessions.Interface, "compact">,
+) {
+  // The provider's harness settings when it runs Claude Code natively
+  const native = Effect.gen(function* () {
+    const provider = yield* ctx.provider.get({ providerID: ClaudeProvider.ID }).pipe(Effect.option)
+    if (Option.isNone(provider)) return
+    return Result.getOrUndefined(ClaudeQueryOptions.native(provider.value.data.settings ?? {}))
+  })
+
   yield* ctx.session.hook(
     "model.request",
     (event) =>
@@ -66,13 +85,49 @@ export const register = Effect.fn("ClaudeSessionHooks.register")(function* (ctx:
       }),
     { providerID: ClaudeProvider.ID },
   )
-  // A native chat runs Claude Code with its own tools, so OpenCode offers none of its own.
+  // A native chat runs Claude Code with its own tools, so OpenCode offers none of its own. The step for a notice of a
+  // turn Claude started on its own streams that turn instead of sending a prompt.
   yield* ctx.session.hook(
     "context",
     (event) =>
       Effect.gen(function* () {
-        const provider = yield* ctx.provider.get({ providerID: ClaudeProvider.ID }).pipe(Effect.option)
-        if (Option.isSome(provider) && provider.value.data.settings?.harness === "native") event.tools = {}
+        if (!(yield* native)) return
+        event.tools = {}
+        const turn = Schema.decodeUnknownOption(ClaudeTurn)(event.messages.at(-1)?.metadata)
+        if (Option.isSome(turn))
+          event.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION] = turn.value[ClaudeSessions.NOTICE_KEY].claudeTurn
+      }),
+    { providerID: ClaudeProvider.ID },
+  )
+  // Claude Code owns a native chat's context. A compaction records the one Claude made on its own, or sends /compact;
+  // either way the summary is Claude's and OpenCode makes no model request of its own.
+  yield* ctx.session.hook(
+    "compaction",
+    (event) =>
+      Effect.gen(function* () {
+        const settings = yield* native
+        if (!settings) return
+        // With several account folders, the chat's transcript is in the one its turns last ran in.
+        const connection = yield* ClaudeProvider.connection(ctx)
+        const folder = yield* ctx.storage.get(ClaudeAccounts.key(event.sessionID))
+        const summary = yield* sessions
+          .compact({
+            sessionID: event.sessionID,
+            model: event.model.id,
+            connection: typeof folder === "string" ? { ...connection, CLAUDE_CONFIG_DIR: folder } : connection,
+            native: settings,
+          })
+          .pipe(Effect.orDie)
+        event.result = { summary }
+      }),
+    { providerID: ClaudeProvider.ID },
+  )
+  // Claude's transcript cannot be rewound, so undo is refused; a fork continues from an earlier message instead.
+  yield* ctx.session.hook(
+    "experimental.revert",
+    (event) =>
+      Effect.gen(function* () {
+        if (yield* native) event.refuse = REVERT_REFUSAL
       }),
     { providerID: ClaudeProvider.ID },
   )
