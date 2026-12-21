@@ -402,6 +402,29 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
             }),
           ],
         }),
+        Spec.make("import", {
+          description: "Import terminal Claude Code sessions into the account's OpenCode server",
+          globalFlags: [Server],
+          params: {
+            configDir: Flag.String("config-dir").pipe(
+              Flag.withDescription("Claude account folder (default: CLAUDE_CONFIG_DIR, else ~/.claude)"),
+              Flag.optional,
+            ),
+            project: Flag.String("project").pipe(
+              Flag.withDescription("Only sessions whose working directory is inside this path"),
+              Flag.optional,
+            ),
+            since: Flag.String("since").pipe(
+              Flag.withDescription("Only sessions changed on or after this date"),
+              Flag.optional,
+            ),
+            model: Flag.String("model").pipe(
+              Flag.withDescription("claude-agent model the imported chats use (default: the server's)"),
+              Flag.optional,
+            ),
+            stateDir: ClaudeAccountParams.stateDir,
+          },
+        }),
       ],
     }),
     Spec.make("models", {

@@ -503,10 +503,17 @@ describe("compaction in native mode", () => {
   it.effect("/compact for a chat with no Claude session yet is refused and opens nothing", () =>
     Effect.gen(function* () {
       const claude = FakeClaude.make([])
-      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, operations().session)
+      const written: unknown[] = []
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, {
+        ...operations().session,
+        metadata: () => Effect.succeed({ "claude-agent": { sessionID: "imported-claude-session" } }),
+        setMetadata: (_, metadata) => Effect.sync(() => void written.push(metadata)),
+      })
       const error = yield* test.sessions.compact({ sessionID: "session-a", model: "haiku", native }).pipe(Effect.flip)
       expect(error.message).toContain("no Claude Code session to compact")
       expect(claude.runs).toHaveLength(0)
+      // The imported chat keeps naming its Claude session.
+      expect(written).toEqual([])
       yield* test.registry.close()
       claude.check()
     }),

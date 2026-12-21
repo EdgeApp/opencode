@@ -1,0 +1,21 @@
+[1mDESCRIPTION[0m
+  Import terminal Claude Code sessions into the account's OpenCode server
+
+[1mUSAGE[0m
+  [36mopencode claude import [flags][0m
+
+[1mFLAGS[0m
+  [32m--config-dir[0m [2mstring[0m    Claude account folder (default: CLAUDE_CONFIG_DIR, else ~/.claude)
+  [32m--project[0m [2mstring[0m       Only sessions whose working directory is inside this path
+  [32m--since[0m [2mstring[0m         Only sessions changed on or after this date
+  [32m--model[0m [2mstring[0m         claude-agent model the imported chats use (default: the server's)
+  [32m--state-dir[0m [2mstring[0m     Directory for ports.json and the server password (default: ~/.config/opencode-claude-accounts)
+
+[1mGLOBAL FLAGS[0m
+  [32m--help[0m, [32m-h[0m                                                          Show help information
+  [32m--version[0m, [32m-v[0m                                                       Show version information
+  [32m--wizard[0m                                                            Start wizard mode for a command
+  [32m--completions[0m [2m<bash|zsh|fish|powershell|sh|pwsh>[0m                    Print shell completion script (choices: bash, zsh, fish, powershell, sh, pwsh)
+  [32m--log-level[0m [2m<all|trace|debug|info|warn|warning|error|fatal|none>[0m    Sets the minimum log level (choices: all, trace, debug, info, warn, warning, error, fatal, none)
+  [32m--print-logs[0m                                                        Print logs to stderr (server logs require --standalone)
+  [32m--server[0m [2mstring[0m                                                     Connect to a server URL instead of the background service
