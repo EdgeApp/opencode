@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { ConfigProvider, Effect, Option } from "effect"
+import { readdirSync } from "node:fs"
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -507,6 +508,30 @@ describe("run (U20, U21)", () => {
     } finally {
       api.handle.stop(true)
     }
+  })
+
+  test("reading each transcript's entrypoint leaves no file open", async () => {
+    const dir = path.join(account, "projects", "-anywhere")
+    await mkdir(dir, { recursive: true })
+    const ids = Array.from({ length: 200 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`)
+    await Promise.all(
+      ids.map((id) =>
+        writeFile(
+          path.join(dir, `${id}.jsonl`),
+          [
+            JSON.stringify({ type: "user", uuid: "u", sessionId: id, entrypoint: "cli", message: {} }),
+            // Enough lines after it that the read stops before the end of the file
+            ...Array.from({ length: 2000 }, () => JSON.stringify({ type: "assistant", message: { text: "x".repeat(200) } })),
+          ].join("\n") + "\n",
+        ),
+      ),
+    )
+    const open = () => readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length
+    const before = open()
+    const real = ClaudeImport.host()
+    for (const id of ids) expect(await real.entrypoint(id, account)).toBe("cli")
+    Bun.gc(true)
+    expect(open() - before).toBeLessThan(10)
   })
 
   test("fails with the folder named when no server is recorded and none is given", async () => {

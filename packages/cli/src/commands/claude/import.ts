@@ -482,7 +482,8 @@ export function host(): Host {
 const ENTRYPOINT_LINES = 50
 
 async function entrypoint(file: string) {
-  const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
+  const input = createReadStream(file)
+  const lines = createInterface({ input, crlfDelay: Infinity })
   try {
     let read = 0
     for await (const line of lines) {
@@ -495,6 +496,8 @@ async function entrypoint(file: string) {
     return
   } finally {
     lines.close()
+    // Closing the reader leaves a stream it stopped early paused with its file open.
+    input.destroy()
   }
 }
 
