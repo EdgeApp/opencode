@@ -1,7 +1,7 @@
 export * as ClaudeQueryOptions from "./query-options.js"
 
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
-import type { Options } from "@anthropic-ai/claude-agent-sdk"
+import type { Options, PostCompactHookInput } from "@anthropic-ai/claude-agent-sdk"
 import { Result } from "effect"
 import os from "node:os"
 import path from "node:path"
@@ -176,6 +176,8 @@ export async function session(input: {
   readonly native?: Native
   // Asks OpenCode for Claude Code's permission prompts and questions in native mode
   readonly bridge?: NativePermission.Bridge
+  // Native mode: Claude Code compacted its context, by /compact, inside a turn or while idle
+  readonly onCompact?: (input: PostCompactHookInput) => void
 }): Promise<Options> {
   const turn = {
     cwd: input.directory,
@@ -202,6 +204,19 @@ export async function session(input: {
         canUseTool: input.bridge && NativePermission.canUseTool(input.bridge),
         // Every chat is a transcript that `claude --resume` can open.
         persistSession: true,
+        // Neither compact_boundary nor the result carries the summary, so OpenCode records it from this hook.
+        hooks: {
+          PostCompact: [
+            {
+              hooks: [
+                async (hook) => {
+                  if (hook.hook_event_name === "PostCompact") input.onCompact?.(hook)
+                  return {}
+                },
+              ],
+            },
+          ],
+        },
       }
     : {
         ...base(input),
