@@ -18,10 +18,15 @@ export function decide(prompt: LanguageModelV3Prompt, record?: SessionRecord.Rec
   // Changed histories need an isolated branch, or a rebuild when no safe checkpoint survives.
   if (matched < saved.length) return { kind: "changed", start: 0 } as const
 
-  // Claude's drained transcript owns the interrupted reply, not OpenCode's partial copy.
+  // Claude's drained transcript owns the interrupted reply, not OpenCode's partial copy. Claude Code's own calls are
+  // part of that reply; a call to an OpenCode tool still needs its result sent.
   while (record?.interrupted && groups[matched]?.role === "assistant") {
     const reply = prompt[groups[matched]!.start]!
-    if (reply.role !== "assistant" || reply.content.some((part) => part.type === "tool-call")) break
+    if (
+      reply.role !== "assistant" ||
+      reply.content.some((part) => part.type === "tool-call" && part.providerExecuted !== true)
+    )
+      break
     matched++
   }
   const start = groups[matched]?.start ?? prompt.length
@@ -46,7 +51,8 @@ export function boundary(prompt: LanguageModelV3Prompt, record?: SessionRecord.R
     for (const message of prompt.slice(group.start, group.end)) {
       if (message.role === "system") continue
       for (const part of message.content) {
-        if (part.type === "tool-call") pending.add(part.toolCallId)
+        // Claude Code settles its own calls; one cut off mid-tool has no stored result and must not hold a fork point.
+        if (part.type === "tool-call" && part.providerExecuted !== true) pending.add(part.toolCallId)
         if (part.type === "tool-result") pending.delete(part.toolCallId)
       }
     }

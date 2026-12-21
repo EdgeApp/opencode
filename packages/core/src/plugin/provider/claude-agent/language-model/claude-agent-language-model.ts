@@ -58,7 +58,9 @@ export class Model implements LanguageModelV3 {
     const sourceID = primary ? headers[RequestKind.FORK_HEADER] : branch ? session : undefined
     // Branches offer the chat's tools and system prompt so Claude reuses the chat's prompt cache.
     const offered = primary || branch ? tools : []
-    const convert = ConvertClaudeStream.make(offered)
+    // Only the chat's own turns run natively. Titles and branches are OpenCode's own side calls.
+    const native = primary ? this.native : undefined
+    const convert = ConvertClaudeStream.make(offered, native !== undefined)
     // Titles are standalone tasks, so OpenCode's system prompt replaces Claude Code's.
     const system =
       primary || branch ? ClaudeSystemPrompt.make(agent, instructions) : ClaudeSystemPrompt.utility(options.prompt)
@@ -79,8 +81,7 @@ export class Model implements LanguageModelV3 {
               system,
               prompt: options.prompt,
               tools: offered,
-              // Only the chat's own turns run natively. Titles and branches are OpenCode's own side calls.
-              native: primary ? this.native : undefined,
+              native,
               emit: (message) => {
                 if (cancelled) return
                 for (const part of convert(message)) controller.enqueue(part)
