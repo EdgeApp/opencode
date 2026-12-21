@@ -14,3 +14,4 @@
 
 [1mSUBCOMMANDS[0m
   [36maccounts[0m    Manage one background OpenCode server per Claude account folder
+  [36mimport[0m      Import terminal Claude Code sessions into the account's OpenCode server

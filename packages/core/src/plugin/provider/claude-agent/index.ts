@@ -66,6 +66,10 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
         session: {
           compact: (sessionID) => ctx.session.compact({ sessionID: Session.ID.make(sessionID) }),
           synthetic: (notice) => ctx.session.synthetic({ ...notice, sessionID: Session.ID.make(notice.sessionID) }),
+          metadata: (sessionID) =>
+            ctx.session.get({ sessionID: Session.ID.make(sessionID) }).pipe(Effect.map((session) => session.metadata)),
+          setMetadata: (sessionID, metadata) =>
+            ctx.session.update({ sessionID: Session.ID.make(sessionID), metadata: metadata as Session.Metadata }),
         },
       })
       yield* ctx.event
