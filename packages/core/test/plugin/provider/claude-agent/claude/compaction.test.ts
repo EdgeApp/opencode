@@ -709,7 +709,9 @@ describe("turns Claude starts on its own in native mode", () => {
       expect(said(step).slice(ownText.length)).toContain("LANTERN")
       const run = claude.runs[0]!
       expect(userMessages(run)).toHaveLength(2)
-      expect(userMessages(run).at(-1).message.content).toContainEqual({ type: "text", text: RECALL })
+      // Only the prompt: the notice is of the turn this step streamed, which Claude wrote and must not answer again.
+      expect(userMessages(run).at(-1).message.content).toEqual([{ type: "text", text: RECALL }])
+      expect(JSON.stringify(userMessages(run).at(-1).message.content)).not.toContain(notice.text)
       // The input's checkpoint is the user message Claude received.
       const after = yield* record(test.storage)
       expect(after.history!.at(-2)!.claudeMessageID).toBe(userMessages(run).at(-1).uuid)

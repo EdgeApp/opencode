@@ -114,6 +114,9 @@ interface Entry {
   notices: SDKTaskNotificationMessage[]
   // Commands of background Bash calls by tool use ID, to label their completion
   readonly shells: Map<string, string>
+  // The notice text admitted for each turn Claude started on its own, by the turn's first message, so the step that
+  // streams the turn leaves its notice out of what it sends Claude
+  readonly noticeTexts: Map<string, string>
   // Tool use IDs of subagent calls Claude waits on, whose notifications belong to the turn that made them
   readonly subagents: Set<string>
   // The Claude session the entry's record was forked from, for the next session log line
@@ -125,6 +128,19 @@ interface Entry {
 // Claude Code wraps its compact summary in <summary> tags, sometimes after an <analysis> block and before a sign-off.
 // Markdown would take the opening tag and the paragraph after it as an HTML block and hide them, so OpenCode keeps the
 // summary as Claude Code shows it: the analysis dropped and the tags replaced by their text.
+// The prompt without one new user message for each given notice text, so indexes before `start` keep their place.
+export function withoutNotices(prompt: Request["prompt"], start: number, texts: readonly string[]): Request["prompt"] {
+  const left = [...texts]
+  return prompt.filter((message, index) => {
+    if (index < start || message.role !== "user") return true
+    const text = message.content.map((part) => (part.type === "text" ? part.text : "\0")).join("")
+    const at = left.indexOf(text)
+    if (at < 0) return true
+    left.splice(at, 1)
+    return false
+  })
+}
+
 export function summaryText(summary: string) {
   return summary
     .replace(/<analysis>[\s\S]*?<\/analysis>/, "")
@@ -498,6 +514,8 @@ export function registry() {
       for (const item of notices) if (item.tool_use_id) entry.shells.delete(item.tool_use_id)
       const text = notice?.summary ?? userText(first) ?? "Claude Code started a turn on its own."
       const claudeTurn = { [NOTICE_KEY]: { claudeTurn: first.uuid } }
+      entry.noticeTexts.set(first.uuid, text)
+      if (entry.noticeTexts.size > MAX_NOTICES) entry.noticeTexts.delete(entry.noticeTexts.keys().next().value!)
       // A finished background Bash draws as OpenCode's own finished shell; anything else as a labelled text notice.
       const fields =
         notice && command !== undefined
@@ -514,6 +532,7 @@ export function registry() {
             yield* Effect.logWarning(cause)
             // No step will stream the turn, so its buffer goes and the process can idle again.
             entry.process?.session.dropTurn(first.uuid)
+            entry.noticeTexts.delete(first.uuid)
             yield* backgroundDone(entry)
           }),
         ),
@@ -675,17 +694,25 @@ export function registry() {
       start: number,
       continuation?: ToolContinuation,
     ) {
+      const build = (prompt: Request["prompt"]) => {
+        if (request.sessionID || entry.record) return CatchUp.content(prompt, continuation?.end ?? start)
+        return ConvertToClaudeMessage.content(prompt)
+      }
       // Validate before opening a process: a rejected rebuild must not pair an empty process with the old record.
-      const content = yield* attemptSync(() => {
-        if (request.sessionID || entry.record) return CatchUp.content(request.prompt, continuation?.end ?? start)
-        return ConvertToClaudeMessage.content(request.prompt)
-      })
+      let content = yield* attemptSync(() => build(request.prompt))
       const live = yield* open(entry, request)
       const session = live.session
       // Claude's own turns are already in its transcript; their step streams them. Without the process that ran one (a
       // restart), its notice is sent as a prompt instead.
       const asked = request.claudeTurns ?? []
       const claudeTurns = asked.filter((uuid) => session.hasTurn(uuid))
+      for (const uuid of asked) if (!session.hasTurn(uuid)) entry.noticeTexts.delete(uuid)
+      // Input steered in with them goes to Claude without the notices of the turns streamed here, which Claude wrote.
+      const streamed = claudeTurns.flatMap((uuid) => {
+        const text = entry.noticeTexts.get(uuid)
+        return text === undefined ? [] : [text]
+      })
+      if (streamed.length > 0) content = yield* attemptSync(() => build(withoutNotices(request.prompt, continuation?.end ?? start, streamed)))
       // Every new message is the notice of a turn streamed here, so Claude is sent nothing.
       const noticesOnly = claudeTurns.length > 0 && claudeTurns.length === asked.length && !request.claudeTurnInput
 
@@ -972,6 +999,7 @@ export function registry() {
       used: 0,
       notices: [],
       shells: new Map(),
+      noticeTexts: new Map(),
       subagents: new Set(),
     })
 
