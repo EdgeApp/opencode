@@ -38,18 +38,19 @@ export function make(tools: readonly LanguageModelV3FunctionTool[], native = fal
     return answer
   }
   const finishMetadata = () => (rateLimit ? { [Provider.ID.claudeAgent]: { rateLimit } } : undefined)
-
-  return (message: SDKMessage): LanguageModelV3StreamPart[] => {
-    const parts: LanguageModelV3StreamPart[] = []
-    // A rejection or dismissal interrupts Claude's turn, which can end without a result for that call.
-    if (message.type === "result") {
-      for (const [id, toolName] of nativeCalls) {
-        const answer = settled(id, toolName)
-        if (!answer) continue
-        nativeCalls.delete(id)
-        if (answer === "dismissed") parts.push(dismissal(id))
-      }
+  // A rejection or dismissal interrupts Claude's turn, which can end without a result for that call.
+  const settleTurn = (parts: LanguageModelV3StreamPart[]) => {
+    for (const [id, toolName] of nativeCalls) {
+      const answer = settled(id, toolName)
+      if (!answer) continue
+      nativeCalls.delete(id)
+      if (answer === "dismissed") parts.push(dismissal(id))
     }
+  }
+
+  const convert = (message: SDKMessage): LanguageModelV3StreamPart[] => {
+    const parts: LanguageModelV3StreamPart[] = []
+    if (message.type === "result") settleTurn(parts)
     // A turn the user stopped by rejecting a prompt or dismissing a question ends as Claude ended it, not as a failure.
     const error =
       stopped && message.type === "result" && message.subtype === "error_during_execution"
@@ -226,6 +227,15 @@ export function make(tools: readonly LanguageModelV3FunctionTool[], native = fal
     }
     return parts
   }
+  // One step can stream several of Claude's turns, and only the last one's result reaches `convert`. Each earlier turn
+  // ends here instead: its calls settle, and a stop in it says nothing about how the next turn ends.
+  const endTurn = (): LanguageModelV3StreamPart[] => {
+    const parts: LanguageModelV3StreamPart[] = []
+    settleTurn(parts)
+    stopped = false
+    return parts
+  }
+  return Object.assign(convert, { endTurn })
 }
 
 const dismissal = (toolCallId: string): LanguageModelV3StreamPart => ({

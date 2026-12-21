@@ -200,7 +200,7 @@ const layer = Layer.effect(
                     reason: "manual",
                     error: Cause.hasInterruptsOnly(compacted.cause)
                       ? { type: "aborted", message: "Compaction cancelled" }
-                      : { type: "compaction.failed", message: Cause.pretty(compacted.cause) },
+                      : { type: "compaction.failed", message: failureMessage(compacted.cause) },
                     inputID,
                   })
                   return yield* Effect.failCause(compacted.cause)
@@ -646,3 +646,9 @@ export const node = makeLocationNode({
     Database.node,
   ],
 })
+
+// A compaction hook can only fail by dying. Its error reads as its message, as a failed step's does, not as a stack.
+function failureMessage(cause: Cause.Cause<unknown>) {
+  const error = Cause.squash(cause)
+  return error instanceof Error && error.message !== "" ? error.message : Cause.pretty(cause)
+}

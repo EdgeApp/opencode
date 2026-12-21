@@ -292,8 +292,8 @@ describe("native questions", () => {
 })
 
 // One native Write that Claude Code asked about, its error result, and the result that ends the turn
-function stoppedTurn(id: string, withResult = true) {
-  const messages = [
+function stoppedMessages(id: string, withResult = true) {
+  return [
     {
       type: "assistant",
       parent_tool_use_id: null,
@@ -330,8 +330,11 @@ function stoppedTurn(id: string, withResult = true) {
       usage: { input_tokens: 1, output_tokens: 1 },
     },
   ]
+}
+
+function stoppedTurn(id: string, withResult = true) {
   const convert = ConvertClaudeStream.make([], true)
-  return messages.flatMap((message) => convert(message as unknown as SDKMessage))
+  return stoppedMessages(id, withResult).flatMap((message) => convert(message as unknown as SDKMessage))
 }
 
 describe("turns the user stopped", () => {
@@ -355,6 +358,35 @@ describe("turns the user stopped", () => {
     const parts = stoppedTurn("toolu_open", false)
     expect(parts.some((part) => part.type === "error")).toBe(false)
     expect(parts.at(-1)).toMatchObject({ type: "finish" })
+  })
+
+  test("a stop in an earlier turn of the step leaves a later turn's failure an error", async () => {
+    const test = fake({ outcome: declined })
+    await test.canUseTool("Write", { file_path: "/tmp/project/bye.txt" }, options("toolu_earlier"))
+    const convert = ConvertClaudeStream.make([], true)
+    const [call, rejection, result] = stoppedMessages("toolu_earlier")
+    // Claude's own turn, stopped by the rejection; the step withholds its result and marks where it ended.
+    for (const message of [call, rejection]) convert(message as unknown as SDKMessage)
+    expect(convert.endTurn()).toEqual([])
+    // The prompt steered in after it then fails on its own.
+    expect(convert(result as unknown as SDKMessage).at(-1)).toMatchObject({ type: "error" })
+  })
+
+  test("a dismissed question in an earlier turn of the step settles when that turn ends", async () => {
+    const convert = ConvertClaudeStream.make([], true)
+    convert({
+      type: "assistant",
+      parent_tool_use_id: null,
+      session_id: "native",
+      uuid: "a1",
+      message: {
+        id: "msg_1",
+        usage: { input_tokens: 1, output_tokens: 1 },
+        content: [{ type: "tool_use", id: "toolu_question", name: NativeQuestion.TOOL, input: { questions: [] } }],
+      },
+    } as unknown as SDKMessage)
+    NativeQuestion.dismiss("toolu_question")
+    expect(convert.endTurn()).toMatchObject([{ type: "tool-result", toolCallId: "toolu_question", isError: true }])
   })
 
   test("a failed turn nobody stopped stays an error, and a subagent's rejection is not remembered", async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
+import type { HookInput, PostCompactHookInput } from "@anthropic-ai/claude-agent-sdk"
 import { ClaudeQueryOptions } from "@opencode/core/plugin/provider/claude-agent/claude/query-options"
 import type { NativePermission } from "@opencode/core/plugin/provider/claude-agent/tools/native-permission"
 import { PendingTools } from "@opencode/core/plugin/provider/claude-agent/tools/pending"
@@ -36,6 +37,7 @@ const options = (
     native?: ClaudeQueryOptions.Native
     tools?: LanguageModelV3FunctionTool[]
     bridge?: NativePermission.Bridge
+    onCompact?: (input: PostCompactHookInput) => void
   } = {},
 ) =>
   ClaudeQueryOptions.session({
@@ -53,6 +55,7 @@ const options = (
     resume: "claude-session",
     native: input.native,
     bridge: input.bridge,
+    onCompact: input.onCompact,
   })
 
 const native = (permissionMode: ClaudeQueryOptions.Native["permissionMode"] = "bypassPermissions") =>
@@ -125,6 +128,8 @@ describe("Claude query options", () => {
       effort: "high",
       includePartialMessages: true,
       persistSession: true,
+      // Claude Code's PostCompact hook is the only one OpenCode adds; the account's own hooks still load.
+      hooks: { PostCompact: [{ hooks: [expect.any(Function)] }] },
       resume: "claude-session",
     })
     for (const key of [
@@ -136,7 +141,6 @@ describe("Claude query options", () => {
       "settings",
       "strictMcpConfig",
       "skills",
-      "hooks",
     ])
       expect(Object.hasOwn(result, key) && result[key as keyof typeof result] !== undefined).toBe(false)
     // A new chat gets its own Claude session ID.
@@ -204,5 +208,27 @@ describe("Claude query options", () => {
       expect(result.permissionMode).toBe(permissionMode)
       expect(result.canUseTool).toEqual(expect.any(Function))
     }
+  })
+
+  test("native options hand Claude Code's compactions to OpenCode through the PostCompact hook", async () => {
+    const compacted: PostCompactHookInput[] = []
+    const result = await options({
+      native: { permissionMode: "bypassPermissions", idleDays: 7, maxProcesses: 8 },
+      onCompact: (input) => compacted.push(input),
+    })
+    const callback = result.hooks!.PostCompact![0]!.hooks[0]!
+    const hook = {
+      session_id: "claude-session",
+      transcript_path: "/tmp/t.jsonl",
+      cwd: "/tmp/project",
+      hook_event_name: "PostCompact",
+      trigger: "auto",
+      compact_summary: "SUMMARY",
+    } satisfies PostCompactHookInput
+    const signal = new AbortController().signal
+    expect(await callback(hook, undefined, { signal })).toEqual({})
+    // Another event on the same callback is not a compaction.
+    await callback({ ...hook, hook_event_name: "PreCompact" } as unknown as HookInput, undefined, { signal })
+    expect(compacted).toEqual([hook])
   })
 })

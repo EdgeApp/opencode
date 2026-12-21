@@ -75,6 +75,7 @@ export const start = Effect.fn(function* (
   settings?: Record<string, unknown>,
   retain?: Effect.Effect<void, never, Scope.Scope>,
   ask?: ClaudeSessions.AttachInput["ask"],
+  session?: ClaudeSessions.AttachInput["session"],
 ) {
   const registry = ClaudeSessions.registry()
   yield* Effect.addFinalizer(() => registry.close())
@@ -90,6 +91,7 @@ export const start = Effect.fn(function* (
     directory: "/tmp/opencode",
     retain,
     ask,
+    session,
   }
   const sessions = yield* registry.attach(input)
   const accounts = ClaudeAccounts.make({ sessions, storage: saved })

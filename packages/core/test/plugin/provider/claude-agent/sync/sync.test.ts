@@ -4,6 +4,7 @@ import { Fingerprint } from "@opencode/core/plugin/provider/claude-agent/sync/fi
 import { SyncDecision } from "@opencode/core/plugin/provider/claude-agent/sync/decide"
 import { CatchUp } from "@opencode/core/plugin/provider/claude-agent/sync/catch-up"
 import { Checkpoints } from "@opencode/core/plugin/provider/claude-agent/sync/checkpoints"
+import { SessionRecord } from "@opencode/core/plugin/provider/claude-agent/sync/record"
 
 const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string): LanguageModelV3Prompt[number] => ({
@@ -133,6 +134,41 @@ describe("history reconciliation", () => {
       ),
     ).toEqual({ kind: "catch-up", start: 4 })
     expect(SyncDecision.decide([past[0]!, assistant("Edited"), input[2]!, user("Stop")], saved).kind).toBe("changed")
+  })
+
+  test("input a stopped step never sent goes to Claude without the reply it streamed from Claude's own turn", () => {
+    // The step streamed Claude's own turn for a notice and was stopped before it sent the prompt steered in with it.
+    const notice = user("Background task done")
+    const saved = {
+      claudeSessionID: "claude-a",
+      history: Fingerprint.groups([...past, notice]),
+      interrupted: true,
+      unsent: true,
+    }
+    const kept = [...past, notice, user("Recall"), assistant("Claude's own turn")]
+    const decision = SyncDecision.decide([...kept, user("Next")], saved)
+    expect(decision).toEqual({ kind: "continue", start: 3, skip: { start: 4, end: 5 } })
+    // Claude gets the unsent prompt and the new one as prompts, not its own turn as unseen history.
+    const skip = "skip" in decision ? decision.skip : undefined
+    const sent = CatchUp.content(SyncDecision.withoutSkipped([...kept, user("Next")], skip), decision.start)
+    expect(sent).toEqual([
+      { type: "text", text: "Recall" },
+      { type: "text", text: "Next" },
+    ])
+    // A reply with a call OpenCode ran is not Claude's own turn, so it still goes as history.
+    const opencode: LanguageModelV3Prompt[number] = {
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: "a", toolName: "read", input: { path: "a" } }],
+    }
+    expect(SyncDecision.decide([...past, notice, user("Recall"), opencode, user("Next")], saved)).toEqual({
+      kind: "catch-up",
+      start: 3,
+    })
+    // Without the mark, the same reply is history Claude has not seen.
+    expect(SyncDecision.decide([...kept, user("Next")], { ...saved, unsent: undefined })).toEqual({
+      kind: "catch-up",
+      start: 3,
+    })
   })
 
   test("branches only at a matching checkpoint, never midway through a group of tool calls", () => {
@@ -335,5 +371,117 @@ describe("history reconciliation", () => {
       { type: "text", text: "Continue" },
       { type: "image", source: { type: "base64", media_type: "image/png", data: "BQY=" } },
     ])
+  })
+})
+
+describe("history after Claude compacts", () => {
+  const checkpointMessage = (summary: string) =>
+    user(`<conversation-checkpoint>\nRecord.\n\n<summary>\n${summary}\n</summary>\n</conversation-checkpoint>`)
+  const ids = (prompt: LanguageModelV3Prompt, prefix: string, previous: readonly { hash: string }[] = []) =>
+    Fingerprint.groups(prompt, previous.length ? previous : undefined).map((group, i) => ({
+      hash: group.hash,
+      claudeMessageID: `${prefix}-${i}`,
+    }))
+  // Two turns, a compaction, then one turn on the compacted segment
+  const before = [...past, user("Second"), assistant("Two")]
+  const first = ids(before, "a")
+  const marker = checkpointMessage("Earlier turns")
+  const checkpoint = { hash: Fingerprint.groups([marker])[0]!.hash, claudeMessageID: "summary" }
+  const after = [marker, user("Third"), assistant("Three")]
+  const second = ids(after, "b", [checkpoint]).slice(1)
+  const compacted = {
+    claudeSessionID: "claude-a",
+    history: [...first, checkpoint, ...second],
+    compactions: [4],
+  }
+
+  test("a prompt from the checkpoint is compared with the current segment, and its input never folds into it", () => {
+    expect(SyncDecision.decide([...after, user("Next")], compacted)).toEqual({ kind: "continue", start: 3 })
+    // Just after the compaction was recorded, the checkpoint group alone is the segment.
+    const fresh = { ...compacted, history: [...first, checkpoint] }
+    expect(SyncDecision.decide([marker, user("Third")], fresh)).toEqual({ kind: "continue", start: 1 })
+    // A prompt from the first message no longer lines up with the record.
+    expect(SyncDecision.decide([...before, user("Next")], compacted).kind).not.toBe("continue")
+    // Another summary is a different segment.
+    expect(SyncDecision.decide([checkpointMessage("Other"), user("Next")], compacted).kind).toBe("fresh")
+  })
+
+  test("a fork point on either side of the compaction keeps the segments inside the forked history", () => {
+    // Before the compaction: the prompt runs from the first message.
+    const early = SyncDecision.boundary([...past, user("Fork here")], compacted)
+    expect(early).toEqual({ messageID: "a-1", start: 2, history: first.slice(0, 2) })
+    // After it: the prompt starts at the checkpoint message followed by a user message.
+    const late = SyncDecision.boundary([...after, user("Fork here")], compacted)
+    expect(late).toEqual({
+      messageID: "b-2",
+      start: 3,
+      history: compacted.history.slice(0, 7),
+      compactions: [4],
+    })
+    // At the checkpoint group itself
+    expect(SyncDecision.boundary([marker, user("Fork here")], compacted)).toMatchObject({
+      messageID: "summary",
+      compactions: [4],
+    })
+    expect(SyncDecision.boundary([checkpointMessage("Other"), user("Fork here")], compacted)).toBeUndefined()
+  })
+
+  test("a rebuilt record keeps every checkpoint before the compaction with its Claude message ID", () => {
+    const prompt = [...after, user("Fourth")]
+    const history = Checkpoints.build({
+      prompt,
+      previous: compacted,
+      userID: "new-user",
+      reply: [{ type: "text", text: "Four" }],
+      messageID: "new-reply",
+      toolMessages: new Map(),
+    })
+    expect(history.slice(0, 7)).toEqual(compacted.history)
+    expect(history.slice(7).map((checkpoint) => checkpoint.claudeMessageID)).toEqual(["new-user", "new-reply"])
+    const record = { ...compacted, history }
+    expect(SyncDecision.decide([...prompt, assistant("Four"), user("Fifth")], record)).toEqual({
+      kind: "continue",
+      start: 5,
+    })
+  })
+
+  test("a long-lived chat keeps only its last MAX_SEGMENTS segments, and forks still line up with the oldest kept", () => {
+    const max = SessionRecord.MAX_SEGMENTS
+    let saved: SessionRecord.Record = { claudeSessionID: "claude-a", history: ids(past, "s") }
+    const turns: LanguageModelV3Prompt[] = []
+    for (let n = 1; n <= max + 2; n++) {
+      const marker = checkpointMessage(`Summary ${n}`)
+      saved = SessionRecord.afterCompaction(saved, {
+        hash: Fingerprint.groups([marker])[0]!.hash,
+        claudeMessageID: `c${n}`,
+      })
+      const turn = [marker, user(`Turn ${n}`), assistant(`Reply ${n}`)]
+      saved = { ...saved, history: [...saved.history!, ...ids(turn, `t${n}`, [saved.history!.at(-1)!]).slice(1)] }
+      turns.push(turn)
+    }
+    // Each segment is its checkpoint and one turn; the record holds max of them, behind an empty segment 0.
+    expect(saved.history).toHaveLength(max * 3)
+    expect(saved.compactions).toEqual(Array.from({ length: max }, (_, index) => index * 3))
+    expect(SessionRecord.segments(saved)).toHaveLength(max + 1)
+    // The current segment continues.
+    expect(SyncDecision.decide([...turns.at(-1)!, user("Next")], saved)).toEqual({ kind: "continue", start: 3 })
+    // The oldest kept segment, which starts at a checkpoint group, still gives a fork point.
+    const oldest = max + 2 - max + 1
+    expect(SyncDecision.boundary([...turns[oldest - 1]!, user("Fork here")], saved)).toEqual({
+      messageID: `t${oldest}-2`,
+      start: 3,
+      history: saved.history!.slice(0, 3),
+      compactions: [0],
+    })
+    // A fork before it starts a fresh Claude session.
+    expect(SyncDecision.boundary([...turns[0]!, user("Fork here")], saved)).toBeUndefined()
+    expect(SyncDecision.boundary([...past, user("Fork here")], saved)).toBeUndefined()
+  })
+
+  test("a record under MAX_SEGMENTS keeps its whole history", () => {
+    const next = checkpointMessage("Later")
+    const grown = SessionRecord.afterCompaction(compacted, { hash: Fingerprint.groups([next])[0]!.hash })
+    expect(grown.history!.slice(0, compacted.history.length)).toEqual(compacted.history)
+    expect(grown.compactions).toEqual([4, compacted.history.length])
   })
 })
