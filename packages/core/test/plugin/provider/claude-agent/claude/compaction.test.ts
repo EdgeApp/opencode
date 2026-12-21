@@ -368,6 +368,40 @@ describe("compaction in native mode", () => {
     }),
   )
 
+  it.effect("Claude compacting again before OpenCode records its first compaction asks for one record, never a /compact", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING }),
+        FakeClaude.expectInterrupt(),
+      ])
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      yield* turn(spy(test.model).model, [user(REMEMBER!)])
+      const run = claude.runs[0]!
+      const first = ownCompaction(run, { summary: "First summary" })
+      yield* Effect.promise(async () => {
+        await run.send(first.hook)
+        await run.send(first.boundary)
+      })
+      yield* Effect.promise(() => ops.compactCalled)
+      // OpenCode has taken that request but its hook has not run when Claude compacts again.
+      const second = ownCompaction(run, { summary: "Second summary" })
+      yield* Effect.promise(async () => {
+        await run.send(second.hook)
+        await run.send(second.boundary)
+        await settle()
+      })
+      expect(ops.compacted).toEqual(["session-a"])
+      // The one hook call records the newest compaction as it is, without a /compact.
+      expect(yield* test.sessions.compact({ sessionID: "session-a", model: "haiku", native })).toBe("Second summary")
+      expect(userMessages(run)).toHaveLength(1)
+      expect((yield* record(test.storage)).compacted).toBe("Second summary")
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
   it.effect("Claude's compaction inside a turn is recorded at once, and the next prompt from it continues", () =>
     Effect.gen(function* () {
       const drain = Promise.withResolvers<void>()

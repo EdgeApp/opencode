@@ -108,6 +108,9 @@ interface Entry {
   retiring?: boolean
   // Claude compacted and its PostCompact hook gave this summary. Kept until a prompt starts at the recorded compaction.
   compacted?: Compaction
+  // OpenCode was asked to record a compaction Claude made on its own and its compaction hook has not run yet. That
+  // hook records the newest mark, so a compaction Claude makes meanwhile asks for no other.
+  ownCompaction?: boolean
   // A /compact this registry sent, waiting for Claude's compact_boundary
   compacting?: PromiseWithResolvers<void>
   // Background task notifications not yet published with the turn Claude starts for them
@@ -478,7 +481,8 @@ export function registry() {
       // A subagent compacting its own context leaves Claude's main session as it was.
       if (hook.agent_id) return
       entry.compacted = { summary: summaryText(hook.compact_summary), trigger: hook.trigger }
-      if (entry.compacting) return
+      if (entry.compacting || entry.ownCompaction) return
+      entry.ownCompaction = true
       runFork(
         Effect.gen(function* () {
           yield* Effect.logInfo("claude-agent native compaction", {
@@ -488,7 +492,14 @@ export function registry() {
           })
           const session = serving().input.session
           if (session) yield* session.compact(sessionID)
-        }).pipe(Effect.catchCause((cause) => Effect.logWarning(cause))),
+          else entry.ownCompaction = undefined
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.sync(() => {
+              entry.ownCompaction = undefined
+            }).pipe(Effect.andThen(Effect.logWarning(cause))),
+          ),
+        ),
       )
     }
 
@@ -1050,8 +1061,9 @@ export function registry() {
     const compact = Effect.fn("ClaudeSessions.compact")(function* (asked: CompactRequest) {
       const existing = entries.get(asked.sessionID)
       const own = existing?.compacted
-      if (existing && own && !own.recorded) {
-        yield* keepMark(existing, asked.sessionID, own)
+      if (existing && own && (existing.ownCompaction || !own.recorded)) {
+        existing.ownCompaction = undefined
+        if (!own.recorded) yield* keepMark(existing, asked.sessionID, own)
         return own.summary
       }
       const connection = asked.connection && ClaudeQueryOptions.withoutDefaultFolder(asked.connection, input.io)
