@@ -197,11 +197,15 @@ export interface Run {
   readonly received: any[]
   readonly closed: Promise<void>
   readonly exit: (code: number) => Promise<void>
+  // Writes a message claude sends on its own, outside any scripted step
+  readonly send: (message: any) => Promise<void>
 }
 
 export type Fake = ReturnType<typeof make>
 
-export function make(script: readonly Step[], options?: { readonly probes?: boolean }) {
+// `stops`: answer interrupts outside the script, for processes another process's start retires at any moment. Each
+// process must be idle when it is interrupted.
+export function make(script: readonly Step[], options?: { readonly probes?: boolean; readonly stops?: boolean }) {
   const runs: Run[] = []
   const errors: string[] = []
   const transcripts = new Map<string, SessionMessage[]>()
@@ -224,6 +228,10 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
       async exit(code) {
         process.exit(code, null)
         // Let the SDK consume stdout's end and the process exit before the next request.
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      },
+      async send(message) {
+        process.stdout.write(JSON.stringify(message) + "\n")
         await new Promise<void>((resolve) => setImmediate(resolve))
       },
     }
@@ -272,6 +280,13 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
         process.stdout.write(JSON.stringify(reply) + "\n")
         return
       }
+    }
+    if (options?.stops && type === "interrupt" && !matches) {
+      process.stdout.write(
+        JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: message.request_id } }) +
+          "\n",
+      )
+      return
     }
     if (!step || !matches) {
       errors.push(`unexpected ${type ?? message.type}, the next step is ${step?.type ?? "the end of the script"}`)

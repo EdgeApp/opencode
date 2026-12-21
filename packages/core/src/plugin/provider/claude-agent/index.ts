@@ -11,6 +11,7 @@ import { ClaudeProvider } from "./provider.js"
 import { ClaudeSessionHooks } from "./session.js"
 import { ClaudeWebSearchProvider } from "./websearch.js"
 import { Environment } from "../../../environment/index.js"
+import { LocationLifecycle } from "../../../location-lifecycle.js"
 import type { PluginInternal } from "../../internal.js"
 
 export const ID = "opencode.provider.claude-agent"
@@ -31,7 +32,14 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
         () => ClaudeProvider.connection(ctx),
         () => ClaudeProvider.configDirs(ctx),
       )
-      const sessions = yield* registry.attach({ io, status, storage: ctx.storage, directory: ctx.location.directory })
+      const lifecycle = yield* Effect.serviceOption(LocationLifecycle.Service)
+      const sessions = yield* registry.attach({
+        io,
+        status,
+        storage: ctx.storage,
+        directory: ctx.location.directory,
+        retain: Option.getOrUndefined(Option.map(lifecycle, (service) => service.retain)),
+      })
       yield* ctx.event
         .subscribe({
           types: [

@@ -3,7 +3,7 @@ export * as ClaudeSessionHooks from "./session.js"
 import { AssistantMessage, ToolMessage } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionRequest, SessionRequestMessage } from "@opencode/plugin/effect/session"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { Config } from "../../../config.js"
 import { RequestKind } from "./language-model/request-kind.js"
 import { ClaudeProvider } from "./provider.js"
@@ -63,6 +63,16 @@ export const register = Effect.fn("ClaudeSessionHooks.register")(function* (ctx:
           const content = message.content.map((part) => (part.type === "tool-result" ? flagToolError(part) : part))
           return new AssistantMessage({ ...message, content })
         })
+      }),
+    { providerID: ClaudeProvider.ID },
+  )
+  // A native chat runs Claude Code with its own tools, so OpenCode offers none of its own.
+  yield* ctx.session.hook(
+    "context",
+    (event) =>
+      Effect.gen(function* () {
+        const provider = yield* ctx.provider.get({ providerID: ClaudeProvider.ID }).pipe(Effect.option)
+        if (Option.isSome(provider) && provider.value.data.settings?.harness === "native") event.tools = {}
       }),
     { providerID: ClaudeProvider.ID },
   )

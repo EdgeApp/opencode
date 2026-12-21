@@ -6,6 +6,7 @@ import type {
   LanguageModelV3FunctionTool,
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
+import type { ClaudeQueryOptions } from "../claude/query-options.js"
 import type { ClaudeSessions } from "../claude/sessions.js"
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk"
 import { Provider } from "@opencode/schema/provider"
@@ -26,6 +27,8 @@ export class Model implements LanguageModelV3 {
     readonly modelId: string,
     readonly dependencies: Dependencies,
     readonly connection: Readonly<Record<string, string>> = {},
+    // The provider's native-harness settings, when it runs Claude Code natively
+    readonly native?: ClaudeQueryOptions.Native,
   ) {}
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<never> {
@@ -76,6 +79,8 @@ export class Model implements LanguageModelV3 {
               system,
               prompt: options.prompt,
               tools: offered,
+              // Only the chat's own turns run natively. Titles and branches are OpenCode's own side calls.
+              native: primary ? this.native : undefined,
               emit: (message) => {
                 if (cancelled) return
                 for (const part of convert(message)) controller.enqueue(part)
