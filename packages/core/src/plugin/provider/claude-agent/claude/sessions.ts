@@ -109,7 +109,8 @@ interface Entry {
   // Claude compacted and its PostCompact hook gave this summary. Kept until a prompt starts at the recorded compaction.
   compacted?: Compaction
   // OpenCode was asked to record a compaction Claude made on its own and its compaction hook has not run yet. That
-  // hook records the newest mark, so a compaction Claude makes meanwhile asks for no other.
+  // hook records the newest mark, so a compaction Claude makes meanwhile asks for no other. Cleared by that hook or by
+  // the chat's next primary turn, since a compaction OpenCode drops never reaches the hook.
   ownCompaction?: boolean
   // A /compact this registry sent, waiting for Claude's compact_boundary
   compacting?: PromiseWithResolvers<void>
@@ -1061,6 +1062,9 @@ export function registry() {
             entry.retiring = undefined
           }
           entry.active = yield* Effect.withFiber(Effect.succeed)
+          // OpenCode takes a compaction it was asked for ahead of the next prompt, or drops it. Either way a primary turn
+          // means no hook is still coming for it, so Claude's next compaction of its own asks again.
+          if (request.sessionID) entry.ownCompaction = undefined
           const prepared = yield* prepare(entry, request)
           yield* turn(entry, request, prepared.start, prepared.continuation)
         }).pipe(Effect.ensuring(release(entry, request))),
@@ -1081,7 +1085,7 @@ export function registry() {
     const compact = Effect.fn("ClaudeSessions.compact")(function* (asked: CompactRequest) {
       const existing = entries.get(asked.sessionID)
       const own = existing?.compacted
-      if (existing && own && (existing.ownCompaction || !own.recorded)) {
+      if (existing && own && !own.recorded) {
         existing.ownCompaction = undefined
         if (!own.recorded) yield* keepMark(existing, asked.sessionID, own)
         return own.summary

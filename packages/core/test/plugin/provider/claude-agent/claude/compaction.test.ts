@@ -402,6 +402,42 @@ describe("compaction in native mode", () => {
     }),
   )
 
+  it.effect("a compaction OpenCode drops before its hook runs leaves Claude's later compactions recorded", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 2 }),
+        FakeClaude.expectInterrupt(),
+      ])
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      const model = spy(test.model)
+      const first = yield* turn(model.model, [user(REMEMBER!)])
+      const run = claude.runs[0]!
+      const dropped = ownCompaction(run, { summary: "Dropped summary" })
+      yield* Effect.promise(async () => {
+        await run.send(dropped.hook)
+        await run.send(dropped.boundary)
+      })
+      yield* Effect.promise(() => ops.compactCalled)
+      // OpenCode drops that compaction (the chat moved to another provider's model), and the next prompt runs.
+      yield* turn(model.model, [user(REMEMBER!), ...reply(first), user(RECALL!)])
+      const later = ownCompaction(run, { summary: "Later summary" })
+      yield* Effect.promise(async () => {
+        await run.send(later.hook)
+        await run.send(later.boundary)
+        await settle()
+      })
+      // Claude's later compaction asks OpenCode to record it, and the hook takes it as it is.
+      expect(ops.compacted).toEqual(["session-a", "session-a"])
+      expect(yield* test.sessions.compact({ sessionID: "session-a", model: "haiku", native })).toBe("Later summary")
+      expect(userMessages(run)).toHaveLength(2)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
   it.effect("Claude's compaction inside a turn is recorded at once, and the next prompt from it continues", () =>
     Effect.gen(function* () {
       const drain = Promise.withResolvers<void>()
