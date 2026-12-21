@@ -131,6 +131,8 @@ export function stateDir(options: Options, home: string) {
 export async function discover(root: string, home: string): Promise<Folder[]> {
   const names = (await readdir(root))
     .filter((name) => name === ".claude" || (name.startsWith(".claude-") && LABEL.test(name.slice(".claude-".length))))
+    // `.claude` is labelled `default`, so `.claude-default` would take over its service, port and data.
+    .filter((name) => name !== ".claude-default")
     .sort()
   const folders = await Promise.all(
     names.map(async (name) => {
@@ -270,7 +272,12 @@ export function service(input: {
       OPENCODE_CLAUDE_PATH: input.claudePath,
       XDG_DATA_HOME: data,
       XDG_STATE_HOME: state,
-      OPENCODE_CONFIG_CONTENT: configContent(input.folder.dir, input.permissionMode),
+      // The default folder is named as found, not resolved: Claude Code runs it unnamed, with its login in
+      // `~/.claude.json`, only when the configured folder is exactly `~/.claude`.
+      OPENCODE_CONFIG_CONTENT: configContent(
+        input.folder.label === "default" ? input.folder.found : input.folder.dir,
+        input.permissionMode,
+      ),
     },
     data,
     state,

@@ -168,6 +168,17 @@ describe("U24 discovery", () => {
     expect(await exists(plistPath("live"))).toBe(false)
   })
 
+  test(".claude-default is not an account folder, so it never takes over the default's service", async () => {
+    await mkdir(path.join(home, ".claude-default"))
+    await writeFile(path.join(home, ".claude-default", ".claude.json"), login("other@example.com"))
+    const folders = await ClaudeAccounts.discover(home, home)
+    expect(folders.map((folder) => folder.found)).not.toContain(path.join(home, ".claude-default"))
+    const run = fake({ autoLogin: "tester" })
+    await ClaudeAccounts.install({ root: home, stateDir: state }, run.host)
+    expect(await readFile(plistPath("default"), "utf8")).toContain(path.join(home, ".claude"))
+    expect(await readFile(plistPath("default"), "utf8")).not.toContain(".claude-default")
+  })
+
   test("nothing to install reports it and writes no state", async () => {
     const run = fake()
     await ClaudeAccounts.install({ root: home, stateDir: state, only: [path.join(home, ".claude-out")] }, run.host)
@@ -435,6 +446,24 @@ describe("U28 config content", () => {
       })
     },
   )
+
+  test("a symlinked default folder is named unresolved, so Claude Code runs it as the default", async () => {
+    await rm(path.join(home, ".claude"), { recursive: true })
+    await mkdir(path.join(scratch, "accounts", "main"), { recursive: true })
+    await symlink(path.join(scratch, "accounts", "main"), path.join(home, ".claude"))
+    const folder = (await ClaudeAccounts.discover(home, home))[0]!
+    expect(folder.dir).toBe(path.join(scratch, "accounts", "main"))
+    const item = ClaudeAccounts.service({
+      host: fake().host,
+      folder,
+      port: 7421,
+      passwordFile: "/p",
+      claudePath: "/c",
+      permissionMode: "default",
+    })
+    const config = Schema.decodeUnknownSync(Config.Info)(JSON.parse(item.env.OPENCODE_CONFIG_CONTENT))
+    expect(config.providers?.["claude-agent"]?.settings?.configDir).toBe(path.join(home, ".claude"))
+  })
 
   test("install passes --permission-mode through", async () => {
     await ClaudeAccounts.install(
