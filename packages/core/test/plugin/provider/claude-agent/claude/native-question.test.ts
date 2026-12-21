@@ -3,7 +3,7 @@ import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { Form } from "@opencode/core/form"
 import type { NativePermission } from "@opencode/core/plugin/provider/claude-agent/tools/native-permission"
 import { NativeQuestion } from "@opencode/core/plugin/provider/claude-agent/tools/native-question"
-import { Effect } from "effect"
+import { Effect, Exit, Scope } from "effect"
 import { it } from "../../../../lib/effect"
 import { FakeClaude } from "../lib/fake-claude"
 import { TestSessions } from "../lib/sessions"
@@ -123,4 +123,42 @@ describe("Claude's questions in native mode", () => {
           claude.check()
         }),
     )
+
+  it.effect("after a plugin reload, a live process asks with the services of the load serving its location", () =>
+    Effect.gen(function* () {
+      const [startup, answeredTurn, answer, dismissedTurn, dismissal] = FakeClaude.replay("native-question")
+      const claude = FakeClaude.make([
+        startup!,
+        answeredTurn!,
+        answer!,
+        dismissedTurn!,
+        dismissal!,
+        FakeClaude.expectInterrupt(),
+      ])
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE)
+      // The load that opens the process
+      const before = ask({ status: "answered", answer: { q0: "Go", q1: ["tests", "README"] } })
+      const load = yield* Scope.make()
+      const opened = yield* test.registry.attach({ ...test.input, ask: before.value }).pipe(Scope.provide(load))
+      const first = TestSessions.prompt("Ask me which language to use.")
+      const parts = yield* TestSessions.reply(yield* TestSessions.model(opened, NATIVE), first)
+      expect(before.forms).toHaveLength(1)
+
+      // A config edit reloads the plugin: the next load attaches, then the old one closes.
+      const after = ask({ status: "cancelled" })
+      const reloaded = yield* test.registry.attach({ ...test.input, ask: after.value })
+      yield* Scope.close(load, Exit.void)
+      const again = [
+        ...first,
+        { role: "assistant" as const, content: [{ type: "text" as const, text: TestSessions.text(parts) }] },
+        { role: "user" as const, content: [{ type: "text" as const, text: "Ask me again." }] },
+      ]
+      yield* TestSessions.reply(yield* TestSessions.model(reloaded, NATIVE), again)
+      expect(claude.runs).toHaveLength(1)
+      expect(before.forms).toHaveLength(1)
+      expect(after.forms).toHaveLength(1)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
 })
