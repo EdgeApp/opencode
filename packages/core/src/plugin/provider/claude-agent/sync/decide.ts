@@ -2,11 +2,15 @@ export * as SyncDecision from "./decide.js"
 
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { Fingerprint } from "./fingerprint.js"
-import type { SessionRecord } from "./record.js"
+import { SessionRecord } from "./record.js"
 
+// A prompt OpenCode builds after a compaction starts at it, so it is compared with the record's current segment. A
+// segment that starts at a checkpoint group is the user-group prefix, so the input after the checkpoint message does
+// not fold into it.
 export function decide(prompt: LanguageModelV3Prompt, record?: SessionRecord.Record) {
-  const saved = record?.history ?? []
-  const groups = Fingerprint.groups(prompt, record?.interrupted ? saved : undefined)
+  const segment = SessionRecord.current(record)
+  const saved = segment.history
+  const groups = Fingerprint.groups(prompt, record?.interrupted || segment.checkpoint ? saved : undefined)
   if (saved.length === 0) return { kind: "fresh", start: 0 } as const
 
   let matched = 0
@@ -36,12 +40,32 @@ export function decide(prompt: LanguageModelV3Prompt, record?: SessionRecord.Rec
   return { kind, start } as const
 }
 
-// A branch must not end between a native tool call and its results.
+// A branch must not end between a native tool call and its results. The prompt lines up with one segment of the
+// record: the latest whose first checkpoint is the prompt's first group. The found history keeps every earlier segment.
 export function boundary(prompt: LanguageModelV3Prompt, record?: SessionRecord.Record) {
-  const groups = Fingerprint.groups(prompt)
   const history = record?.history ?? []
+  const starts = SessionRecord.segments(record)
+  for (let k = starts.length - 1; k >= 0; k--) {
+    const start = starts[k]!
+    const segment = history.slice(start, starts[k + 1] ?? history.length)
+    const groups = Fingerprint.groups(prompt, k > 0 ? segment : undefined)
+    if (!segment[0] || segment[0].hash !== groups[0]?.hash) continue
+    const found = walk(prompt, groups, segment)
+    if (!found) return
+    const end = start + found.index + 1
+    const compactions = record?.compactions?.filter((index) => index < end)
+    return {
+      messageID: found.messageID,
+      start: found.start,
+      history: history.slice(0, end),
+      ...(compactions?.length ? { compactions } : {}),
+    }
+  }
+}
+
+function walk(prompt: LanguageModelV3Prompt, groups: Fingerprint.Group[], history: readonly SessionRecord.Checkpoint[]) {
   const pending = new Set<string>()
-  let found: { messageID: string; start: number; history: readonly SessionRecord.Checkpoint[] } | undefined
+  let found: { messageID: string; start: number; index: number } | undefined
   for (let i = 0; i < groups.length; i++) {
     const group = groups[i]!
     // Undo can resubmit identical input; keep the current user group for the new turn.
@@ -57,7 +81,7 @@ export function boundary(prompt: LanguageModelV3Prompt, record?: SessionRecord.R
       }
     }
     if (checkpoint.claudeMessageID && pending.size === 0) {
-      found = { messageID: checkpoint.claudeMessageID, start: group.end, history: history.slice(0, i + 1) }
+      found = { messageID: checkpoint.claudeMessageID, start: group.end, index: i }
     }
   }
   return found

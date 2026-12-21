@@ -1,4 +1,5 @@
 import { define } from "@opencode/plugin/effect/plugin"
+import { Session } from "@opencode/schema/session"
 import { Effect, Option, Stream } from "effect"
 import { ClaudeAccounts } from "./claude/accounts.js"
 import { ClaudeIO } from "./claude/io.js"
@@ -62,6 +63,10 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
         directory: ctx.location.directory,
         retain: Option.getOrUndefined(Option.map(lifecycle, (service) => service.retain)),
         ask: { assert: ctx.permission.assert, forms },
+        session: {
+          compact: (sessionID) => ctx.session.compact({ sessionID: Session.ID.make(sessionID) }),
+          synthetic: (notice) => ctx.session.synthetic({ ...notice, sessionID: Session.ID.make(notice.sessionID) }),
+        },
       })
       yield* ctx.event
         .subscribe({
@@ -94,7 +99,7 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
       yield* ClaudeProvider.register(ctx, status, io)
       yield* ClaudeIntegration.register(ctx, status)
       yield* ClaudeAISDK.register(ctx, sessions)
-      yield* ClaudeSessionHooks.register(ctx)
+      yield* ClaudeSessionHooks.register(ctx, sessions)
       yield* ClaudeInstructions.register(ctx)
       yield* ClaudeWebSearchProvider.register(ctx, io)
     }),
