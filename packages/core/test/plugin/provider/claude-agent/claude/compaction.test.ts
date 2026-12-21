@@ -722,6 +722,46 @@ describe("turns Claude starts on its own in native mode", () => {
         }),
     )
 
+  it.effect("a prompt cancelled while it waits for Claude's own turn leaves that turn running", () =>
+    Effect.gen(function* () {
+      const background = FakeClaude.expectTurn({ recording: RECORDING, index: 3 })
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        { ...background, replies: backgroundTurn.slice(0, firstResult + 1) },
+        FakeClaude.expectInterrupt(),
+      ])
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      const model = spy(test.model)
+      const started = yield* turn(model.model, [user(BACKGROUND!)])
+      const run = claude.runs[0]!
+      const end = ownTurn.findIndex((message) => message.type === "result")
+      yield* Effect.promise(async () => {
+        for (const message of ownTurn.slice(0, end)) await run.send(message)
+      })
+      const notice = yield* Effect.promise(() => ops.noticed)
+      const asking = yield* TestSessions.stream(test.model, [
+        ...model.prompts[0]!,
+        { role: "assistant", content: [{ type: "text", text: said(started) }] },
+        { role: "user", content: [{ type: "text", text: RECALL! }] },
+      ])
+      yield* Effect.promise(settle)
+      yield* Effect.promise(() => asking.stream.cancel())
+      yield* Effect.promise(settle)
+      // The cancelled step began no turn, so Claude's turn is not its to interrupt.
+      expect(run.received.filter((message) => message.request?.subtype === "interrupt")).toHaveLength(0)
+      expect(userMessages(run)).toHaveLength(1)
+      yield* Effect.promise(async () => {
+        for (const message of ownTurn.slice(end)) await run.send(message)
+      })
+      model.claudeTurn = ownFirst.uuid
+      const own = yield* turn(model.model, [user(BACKGROUND!), ...reply(started), user(notice.text)])
+      expect(said(own)).toBe(ownText)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
   it.effect("a prompt steered in after a notice streams Claude's turn, then goes to Claude in the same step", () =>
     Effect.gen(function* () {
       const claude = FakeClaude.make([

@@ -285,10 +285,15 @@ export function registry() {
   let handover: Fiber.Fiber<void, never> | undefined
   let uses = 0
 
-  const interrupt = Effect.fn("ClaudeSessions.interrupt")(function* (entry: Entry) {
+  // With `owned`, only the turn it names is interrupted, and none when it names none; the step's state is reset either way.
+  const interrupt = Effect.fn("ClaudeSessions.interrupt")(function* (
+    entry: Entry,
+    owned?: { readonly turn: ClaudeSession.TurnRef | undefined },
+  ) {
     const process = entry.process
     if (!process) return
-    yield* attempt(() => process.session.interrupt())
+    if (!owned) yield* attempt(() => process.session.interrupt())
+    else if (owned.turn) yield* attempt(() => process.session.interrupt(owned.turn))
     process.pending.clear()
     process.waiting = undefined
   }, Effect.uninterruptible)
@@ -799,9 +804,13 @@ export function registry() {
       let interrupted = false
       let started = false
       let parked = false
+      // The turn this step began or is streaming. Claude can open a turn of its own once that one's result arrives, before
+      // the step ends, and only this one is the step's to interrupt.
+      const owned: { turn: ClaudeSession.TurnRef | undefined } = { turn: undefined }
       const step = Effect.gen(function* () {
         for (const [index, uuid] of claudeTurns.entries()) {
           started = true
+          owned.turn = session.turnOf(uuid)
           // A step has one finish: only the last thing it streams ends it.
           const last = noticesOnly && index === claudeTurns.length - 1
           yield* attempt(() =>
@@ -824,6 +833,7 @@ export function registry() {
           }
         }
         started = true
+        owned.turn = session.current
         const outcome = yield* attempt(() => session.readStep(emit, request.tools))
         parked = outcome === "tools"
         completed = true
@@ -833,7 +843,7 @@ export function registry() {
       // A tool boundary ends only the OpenCode step; the Claude turn waits for the results. Anything else interrupts and drains it.
       const interruptUnlessParked = Effect.gen(function* () {
         if (parked) return
-        yield* interrupt(entry).pipe(Effect.orDie)
+        yield* interrupt(entry, owned).pipe(Effect.orDie)
       })
 
       const saveRecord = Effect.gen(function* () {

@@ -27,6 +27,9 @@ export interface Observer {
 
 export type Interface = Awaited<ReturnType<typeof start>>
 
+// Names one turn for `interrupt`.
+export type TurnRef = Pick<Readonly<Turn>, "finished">
+
 // Finished turns of Claude's own kept for a step to stream. One whose notice never reaches a step (removed from
 // OpenCode's queue) goes once newer ones push past this.
 const MAX_UNREAD_TURNS = 8
@@ -120,9 +123,12 @@ export async function start(
   }
   const pump = readAll()
 
-  async function interrupt() {
+  // With `only`, a turn from `current` or `turnOf`, interrupts that turn alone: a turn Claude opened after it ended
+  // keeps running.
+  async function interrupt(only?: TurnRef) {
     const active = turn
     if (!active || active.finished || ended) return
+    if (only !== undefined && active !== only) return
     await session.interrupt()
     // interrupt() resolves before the result and transcript flush, so wait for the drain before another turn starts.
     await active.drained.promise
@@ -245,6 +251,11 @@ export async function start(
       return false
     },
     hasTurn: (uuid: string) => claudeTurns.has(uuid),
+    // The turn open now, and a Claude-started turn by its uuid, for `interrupt` to name.
+    get current(): TurnRef | undefined {
+      return turn
+    },
+    turnOf: (uuid: string): TurnRef | undefined => claudeTurns.get(uuid),
     begin,
     ownTurnEnded,
     readStep,
