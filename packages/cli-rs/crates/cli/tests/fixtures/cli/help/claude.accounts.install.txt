@@ -1,0 +1,21 @@
+[1mDESCRIPTION[0m
+  Install or update a server for each logged-in Claude account folder
+
+[1mUSAGE[0m
+  [36mopencode claude accounts install [flags][0m
+
+[1mFLAGS[0m
+  [32m--base-port[0m [2minteger[0m         Lowest port a new account folder gets
+  [32m--root[0m [2mstring[0m               Directory to scan for .claude and .claude-* folders (default: the login user's home)
+  [32m--state-dir[0m [2mstring[0m          Directory for ports.json and the server password (default: ~/.config/opencode-claude-accounts)
+  [32m--only[0m [2mstring[0m               Only this account folder (repeat for several)
+  [32m--binary[0m [2mstring[0m             OpenCode executable the servers run (default: this CLI)
+  [32m--permission-mode[0m [2mchoice[0m    Claude Code permission mode for the servers' sessions (choices: bypassPermissions, default, acceptEdits, plan)
+
+[1mGLOBAL FLAGS[0m
+  [32m--help[0m, [32m-h[0m                                                          Show help information
+  [32m--version[0m, [32m-v[0m                                                       Show version information
+  [32m--wizard[0m                                                            Start wizard mode for a command
+  [32m--completions[0m [2m<bash|zsh|fish|powershell|sh|pwsh>[0m                    Print shell completion script (choices: bash, zsh, fish, powershell, sh, pwsh)
+  [32m--log-level[0m [2m<all|trace|debug|info|warn|warning|error|fatal|none>[0m    Sets the minimum log level (choices: all, trace, debug, info, warn, warning, error, fatal, none)
+  [32m--print-logs[0m                                                        Print logs to stderr (server logs require --standalone)

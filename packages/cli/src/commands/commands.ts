@@ -70,6 +70,26 @@ const LoginParams = {
   ),
 }
 
+export const ClaudePermissionModes = ["bypassPermissions", "default", "acceptEdits", "plan"] as const
+
+const ClaudeAccountParams = {
+  root: Flag.String("root").pipe(
+    Flag.withDescription("Directory to scan for .claude and .claude-* folders (default: the login user's home)"),
+    Flag.optional,
+  ),
+  stateDir: Flag.String("state-dir").pipe(
+    Flag.withDescription(
+      "Directory for ports.json and the server password (default: ~/.config/opencode-claude-accounts)",
+    ),
+    Flag.optional,
+  ),
+}
+
+const ClaudeAccountOnly = Flag.String("only").pipe(
+  Flag.withDescription("Only this account folder (repeat for several)"),
+  Flag.atLeast(0),
+)
+
 const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME : "opencode", {
   description: "OpenCode command line interface",
   params: {
@@ -343,6 +363,44 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
           params: {
             package: Argument.String("package").pipe(Argument.withDescription("configured package specifier")),
           },
+        }),
+      ],
+    }),
+    Spec.make("claude", {
+      description: "Serve Claude Code accounts through OpenCode",
+      commands: [
+        Spec.make("accounts", {
+          description: "Manage one background OpenCode server per Claude account folder",
+          commands: [
+            Spec.make("install", {
+              description: "Install or update a server for each logged-in Claude account folder",
+              params: {
+                basePort: Flag.Int("base-port").pipe(
+                  Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65_535 }))),
+                  Flag.withDescription("Lowest port a new account folder gets"),
+                  Flag.withDefault(7421),
+                ),
+                ...ClaudeAccountParams,
+                only: ClaudeAccountOnly,
+                binary: Flag.String("binary").pipe(
+                  Flag.withDescription("OpenCode executable the servers run (default: this CLI)"),
+                  Flag.optional,
+                ),
+                permissionMode: Flag.Literals("permission-mode", ClaudePermissionModes).pipe(
+                  Flag.withDescription("Claude Code permission mode for the servers' sessions"),
+                  Flag.withDefault("bypassPermissions"),
+                ),
+              },
+            }),
+            Spec.make("list", {
+              description: "List Claude account folders and their servers",
+              params: ClaudeAccountParams,
+            }),
+            Spec.make("uninstall", {
+              description: "Stop and remove the account servers, keeping their data",
+              params: { ...ClaudeAccountParams, only: ClaudeAccountOnly },
+            }),
+          ],
         }),
       ],
     }),
