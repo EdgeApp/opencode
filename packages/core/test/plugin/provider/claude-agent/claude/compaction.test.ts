@@ -231,7 +231,9 @@ describe("compaction in native mode", () => {
     expect(SUMMARY.startsWith("Summary:\n1. Primary Request")).toBe(true)
     expect(SUMMARY).not.toContain("summary>")
     expect(ClaudeSessions.summaryText("Plain summary")).toBe("Plain summary")
-    expect(ClaudeSessions.summaryText("<summary>a</summary> and more")).toBe("<summary>a</summary> and more")
+    // As a live reply ends, with an analysis before the summary and the CLAUDE.md sign-off after it
+    const live = "<analysis>\nNotes\n</analysis>\n\n<summary>\n1. Intent\n</summary>\n\nPINEAPPLE"
+    expect(ClaudeSessions.summaryText(live)).toBe("1. Intent\n\nPINEAPPLE")
   })
 
   it.effect("/compact takes Claude's summary, and the next prompt continues from the recorded compaction", () =>

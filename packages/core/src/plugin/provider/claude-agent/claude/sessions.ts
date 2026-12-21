@@ -115,11 +115,14 @@ interface Entry {
   forkFrom?: string
 }
 
-// Claude Code wraps its compact summary in <summary> tags. Markdown would take the opening tag and the paragraph after it
-// as an HTML block and hide them, so OpenCode keeps the summary as OpenCode's own: its text alone.
+// Claude Code wraps its compact summary in <summary> tags, sometimes after an <analysis> block and before a sign-off.
+// Markdown would take the opening tag and the paragraph after it as an HTML block and hide them, so OpenCode keeps the
+// summary as Claude Code shows it: the analysis dropped and the tags replaced by their text.
 export function summaryText(summary: string) {
-  const wrapped = /^\s*<summary>\s*([\s\S]*?)\s*<\/summary>\s*$/.exec(summary)
-  return wrapped ? wrapped[1]! : summary
+  return summary
+    .replace(/<analysis>[\s\S]*?<\/analysis>/, "")
+    .replace(/<summary>\s*([\s\S]*?)\s*<\/summary>/, "$1")
+    .trim()
 }
 
 // Bounds what is kept from messages that arrive between turns over a process's 7-day life.
