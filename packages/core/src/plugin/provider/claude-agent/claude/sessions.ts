@@ -249,8 +249,17 @@ const toError = (error: unknown) => (error instanceof Error ? error : new Error(
 const attempt = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: toError })
 const attemptSync = <A>(run: () => A) => Effect.try({ try: run, catch: toError })
 
+// One plugin load's view of a location: its inputs and the services its effects run with
+interface Host {
+  readonly input: AttachInput
+  readonly context: Effect.Success<ReturnType<typeof Effect.context<never>>>
+}
+
 export function registry() {
   const entries = new Map<string, Entry>()
+  // The load serving each location now. A native process outlives the load that opened it (a reload hands it on within
+  // HANDOVER_MS), so its callbacks reach the location's current load, never the closed one that opened it.
+  const hosts = new Map<string, Host>()
   // Side calls share startup/draining with chat, but are tracked only until their request ends.
   const temporary = new Set<Entry>()
   let owners = 0
@@ -326,17 +335,30 @@ export function registry() {
 
   const attach = Effect.fn("ClaudeSessions.attach")(function* (input: AttachInput) {
     const scope = yield* Effect.scope
-    const context = yield* Effect.context<never>()
-    const runFork = Effect.runForkWith(context)
-    const runPromise = Effect.runPromiseWith(context)
-    // The callback lives as long as the Claude process, so it outlasts the request that started it.
+    const own: Host = { input, context: yield* Effect.context<never>() }
+    hosts.set(input.directory, own)
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (hosts.get(input.directory) === own) hosts.delete(input.directory)
+      }),
+    )
+    const serving = () => hosts.get(input.directory) ?? own
+    const runFork = <A, E>(effect: Effect.Effect<A, E>) => Effect.runForkWith(serving().context)(effect)
+    const ask = input.ask
+    // The callback lives as long as the Claude process, so it outlasts the request that started it, and the plugin load
+    // too: each ask reads the permission and form services of the load serving the location then.
     const bridge = (request: Request): NativePermission.Bridge | undefined =>
-      request.native && request.sessionID && input.ask
+      request.native && request.sessionID && ask
         ? {
-            ...input.ask,
             sessionID: request.sessionID,
             directory: input.directory,
-            run: (effect, signal) => runPromise(effect, { signal }),
+            get assert() {
+              return (serving().input.ask ?? ask).assert
+            },
+            get forms() {
+              return (serving().input.ask ?? ask).forms
+            },
+            run: (effect, signal) => Effect.runPromiseWith(serving().context)(effect, { signal }),
           }
         : undefined
     const records = SessionRecord.make(input.storage)
@@ -446,7 +468,8 @@ export function registry() {
             claudeSessionID: hook.session_id,
             trigger: hook.trigger,
           })
-          if (input.session) yield* input.session.compact(sessionID)
+          const session = serving().input.session
+          if (session) yield* session.compact(sessionID)
         }).pipe(Effect.catchCause((cause) => Effect.logWarning(cause))),
       )
     }
@@ -481,7 +504,8 @@ export function registry() {
               metadata: { ...claudeTurn, source: "shell", shellID: notice.task_id, state: SHELL_STATE[notice.status] },
             }
           : { description: label(text), metadata: claudeTurn }
-      const admit = input.session?.synthetic({ sessionID, text, ...fields }) ?? Effect.fail("no session operations")
+      const admit =
+        serving().input.session?.synthetic({ sessionID, text, ...fields }) ?? Effect.fail("no session operations")
       yield* admit.pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
@@ -510,8 +534,8 @@ export function registry() {
       sessionID: string,
       claudeSessionID: string,
     ) {
-      const read = input.session?.metadata
-      const write = input.session?.setMetadata
+      const read = serving().input.session?.metadata
+      const write = serving().input.session?.setMetadata
       if (!read || !write) return
       const metadata = (yield* read(sessionID)) ?? {}
       const current = metadata[NOTICE_KEY]
