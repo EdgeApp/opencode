@@ -2,7 +2,7 @@ export * as TestSessions from "./sessions"
 
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
-import { Effect } from "effect"
+import { Effect, Result, type Scope } from "effect"
 import { ClaudeAccounts } from "@opencode/core/plugin/provider/claude-agent/claude/accounts"
 import { ClaudeQueryOptions } from "@opencode/core/plugin/provider/claude-agent/claude/query-options"
 import { ClaudeSessions } from "@opencode/core/plugin/provider/claude-agent/claude/sessions"
@@ -65,6 +65,7 @@ const build = Effect.fn(function* (
     "haiku",
     { run: (request, signal) => Effect.runPromiseWith(context)(run(request), { signal }) },
     ClaudeQueryOptions.connectionEnv({ settings }),
+    Result.getOrUndefined(ClaudeQueryOptions.native(settings ?? {})),
   )
 })
 
@@ -72,6 +73,7 @@ export const start = Effect.fn(function* (
   claude: FakeClaude.Fake,
   saved = storage(),
   settings?: Record<string, unknown>,
+  retain?: Effect.Effect<void, never, Scope.Scope>,
 ) {
   const registry = ClaudeSessions.registry()
   yield* Effect.addFinalizer(() => registry.close())
@@ -85,6 +87,7 @@ export const start = Effect.fn(function* (
     ),
     storage: saved,
     directory: "/tmp/opencode",
+    retain,
   }
   const sessions = yield* registry.attach(input)
   const accounts = ClaudeAccounts.make({ sessions, storage: saved })

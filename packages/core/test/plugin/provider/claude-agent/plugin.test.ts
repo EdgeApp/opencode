@@ -730,9 +730,78 @@ describe("ClaudeAgentPlugin session hooks", () => {
       expect(event.decision).toEqual({ retry: false })
     }),
   )
+
+  it.live("offers Claude no OpenCode tools in native mode, and keeps them otherwise", () =>
+    Effect.gen(function* () {
+      yield* addPlugin(FakeIO.make({ claude: FakeClaude.make([]) }))
+      yield* addAgents
+      const hooks = yield* PluginHooks.Service
+      const providers = yield* Provider.Service
+      const session = yield* newSession
+      const tools = { read: { description: "Read a file.", input: { type: "object" as const } } }
+      const opencode = yield* hooks.trigger("session", "context", { ...hookEvent(session.id), tools })
+      expect(Object.keys(opencode.tools)).toEqual(["read"])
+      yield* providers.transform((editor) => {
+        editor.update(ClaudeProvider.ID, (provider) => {
+          provider.settings = { harness: "native" }
+        })
+      })
+      const native = yield* hooks.trigger("session", "context", { ...hookEvent(session.id), tools })
+      expect(native.tools).toEqual({})
+      // Branches keep the chat's tools, as they do today.
+      const generate = yield* hooks.trigger("session", "generate", { ...hookEvent(session.id), tools })
+      expect(Object.keys(generate.tools)).toEqual(["read"])
+    }),
+  )
 })
 
 describe("ClaudeAgentPlugin provider config", () => {
+  it.live("reads the native harness settings from the provider's options and rejects an unknown value", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make(
+        [FakeClaude.expectStartup(), FakeClaude.expectTurn(), FakeClaude.expectInterrupt()],
+        { probes: true },
+      )
+      const registry = yield* addPlugin(FakeIO.make({ claude }))
+      const aisdk = yield* AISDK.Service
+      const languageModel = (options: Record<string, unknown>) =>
+        aisdk
+          .runSDK({
+            model: Model.Info.make({
+              ...Model.Info.default(ClaudeProvider.ID, haiku.id),
+              modelID: haiku.id,
+              package: Provider.aisdk(ClaudeProvider.PACKAGE),
+            }),
+            package: ClaudeProvider.PACKAGE,
+            options,
+          })
+          .pipe(Effect.map((sdk): LanguageModelV3 => sdk.sdk.languageModel("haiku")))
+      const reply = (model: LanguageModelV3) =>
+        Effect.tryPromise(() =>
+          model
+            .doStream({
+              prompt: TestSessions.prompt("Remember the marker COPPER-OTTER. Reply only with that marker."),
+              headers: { [RequestKind.SESSION_HEADER]: "session-a", [RequestKind.HEADER]: "primary" },
+            })
+            .then((result) => TestSessions.collect(result.stream)),
+        )
+
+      const rejected = yield* reply(yield* languageModel({ harness: "native", permissionMode: "yolo" })).pipe(
+        Effect.flip,
+      )
+      expect(String(rejected.cause)).toContain("permissionMode must be")
+      expect(claude.runs.filter((run) => run.args.includes("--include-partial-messages"))).toHaveLength(0)
+
+      const parts = yield* reply(yield* languageModel({ harness: "native", permissionMode: "acceptEdits" }))
+      expect(TestSessions.text(parts)).toBe("COPPER-OTTER")
+      const chat = claude.runs.find((run) => run.args.includes("--include-partial-messages"))!
+      expect(chat.args).toContain("--permission-mode=acceptEdits")
+      expect(chat.args).toContain("--setting-sources=user,project,local")
+      yield* registry.close()
+      claude.check()
+    }),
+  )
+
   it.live("passes the configured connection to Claude Code, for the login check and for chats", () =>
     Effect.gen(function* () {
       // The login check is answered by `probes`, so the script is only the chat

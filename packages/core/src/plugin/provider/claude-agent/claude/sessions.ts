@@ -7,7 +7,7 @@ import type {
   LanguageModelV3TextPart,
   LanguageModelV3ToolCallPart,
 } from "@ai-sdk/provider"
-import { Effect, Fiber, Semaphore } from "effect"
+import { Effect, Exit, Fiber, Scope, Semaphore } from "effect"
 import { ClaudeIO } from "./io.js"
 import { ClaudeProbe } from "./probe.js"
 import type { ClaudeStatus } from "./status.js"
@@ -38,6 +38,8 @@ export interface Request {
   readonly prompt: LanguageModelV3Prompt
   readonly tools: readonly LanguageModelV3FunctionTool[]
   readonly emit: (message: SDKMessage) => void
+  // Chat turns on a native-harness provider
+  readonly native?: ClaudeQueryOptions.Native
 }
 
 interface LiveProcess {
@@ -47,6 +49,9 @@ interface LiveProcess {
   effort?: Options["effort"]
   // Settings that need a new process to change. Model and effort change on the running one.
   readonly launch: string
+  readonly native?: ClaudeQueryOptions.Native
+  // Lets the location this process was opened through go once its last native process stops.
+  readonly release: Effect.Effect<void>
   waiting?: string[]
 }
 
@@ -62,6 +67,10 @@ interface Entry {
   configDir?: string
   idle?: Fiber.Fiber<void, never>
   active?: Fiber.Fiber<unknown, unknown>
+  // When a request last used the entry, to retire the least recently used native process first
+  used: number
+  // Picked to make room under the process cap and stopping
+  retiring?: boolean
 }
 
 export interface Interface {
@@ -74,8 +83,15 @@ export interface Interface {
   readonly remove: (sessionID: string) => Effect.Effect<void>
 }
 
+// Native mode sends neither OpenCode's system prompt nor its tools, so changing them keeps the process and its
+// background work.
 const launch = (request: Request) =>
-  JSON.stringify([request.maxOutputTokens, request.connection, request.system, request.tools])
+  request.native
+    ? JSON.stringify([request.maxOutputTokens, request.connection, request.native])
+    : JSON.stringify([request.maxOutputTokens, request.connection, request.system, request.tools])
+
+const idleDelay = (entry: Entry) =>
+  entry.process?.native ? entry.process.native.idleDays * ClaudeQueryOptions.DAY_MS : IDLE_MS
 
 const toError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)))
 const attempt = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: toError })
@@ -87,6 +103,7 @@ export function registry() {
   const temporary = new Set<Entry>()
   let owners = 0
   let handover: Fiber.Fiber<void, never> | undefined
+  let uses = 0
 
   const interrupt = Effect.fn("ClaudeSessions.interrupt")(function* (entry: Entry) {
     const process = entry.process
@@ -104,15 +121,28 @@ export function registry() {
         Effect.sync(() => {
           process.pending.clear()
           entry.process = undefined
-        }),
+          entry.retiring = undefined
+        }).pipe(Effect.andThen(process.release)),
       ),
     )
   }, Effect.uninterruptible)
 
-  const armIdle = Effect.fn("ClaudeSessions.armIdle")(function* (entry: Entry, delay: number = IDLE_MS) {
+  // Background work Claude started (shells, monitors, wake-ups) keeps its process past an early retirement (the process
+  // cap, a finished subagent); the timer is armed again when that work ends. A full idle period since the chat last ran
+  // stops the process whatever it still runs, so a shell that never exits (a dev server, `tail -f`) cannot keep it, and
+  // the location it holds, forever.
+  const armIdle = Effect.fn("ClaudeSessions.armIdle")(function* (entry: Entry, delay = idleDelay(entry)) {
     if (entry.idle) yield* Fiber.interrupt(entry.idle)
     entry.idle = yield* Effect.sleep(delay).pipe(
-      Effect.andThen(entry.lock.withPermit(stop(entry))),
+      Effect.andThen(
+        entry.lock.withPermit(
+          Effect.suspend(() => {
+            if (delay > 0 || !entry.process?.session.background) return stop(entry)
+            entry.retiring = undefined
+            return Effect.void
+          }),
+        ),
+      ),
       Effect.catch((error) => Effect.logWarning(error)),
       Effect.forkDetach,
     )
@@ -146,9 +176,57 @@ export function registry() {
     readonly status: ClaudeStatus.Interface
     readonly storage: SessionRecord.Storage
     readonly directory: string
+    // Keeps the location loaded while it has a live native process, as an open terminal does.
+    readonly retain?: Effect.Effect<void, never, Scope.Scope>
   }) {
     const scope = yield* Effect.scope
+    const runFork = Effect.runForkWith(yield* Effect.context<never>())
     const records = SessionRecord.make(input.storage)
+    let retained = 0
+    let hold: Scope.Closeable | undefined
+
+    const retainLocation = Effect.fn("ClaudeSessions.retainLocation")(function* () {
+      const retain = input.retain
+      if (!retain) return Effect.void
+      if (retained++ === 0) {
+        hold = yield* Scope.make()
+        yield* retain.pipe(Scope.provide(hold))
+      }
+      return Effect.suspend(() => {
+        if (--retained > 0 || !hold) return Effect.void
+        const held = hold
+        hold = undefined
+        return Scope.close(held, Exit.void)
+      })
+    })
+
+    // Over the cap, retire the least recently used idle native processes. Busy ones (a turn, a permission prompt or
+    // question, background work) never stop for this. Their chats resume from Claude's transcript on the next prompt.
+    const makeRoom = Effect.fn("ClaudeSessions.makeRoom")(function* (entry: Entry, max: number) {
+      const live = [...entries.values()].filter((other) => other !== entry && other.process?.native && !other.retiring)
+      if (live.length < max) return
+      const idle = live
+        .filter((other) => !other.active && !other.process?.waiting && !other.process?.session.background)
+        .sort((a, b) => a.used - b.used)
+        .slice(0, live.length - max + 1)
+      for (const other of idle) {
+        other.retiring = true
+        yield* armIdle(other, 0)
+      }
+      if (idle.length < live.length - max + 1)
+        yield* Effect.logWarning("claude-agent native process cap reached, every live process is busy", {
+          maxProcesses: max,
+          live: live.length - idle.length,
+        })
+    })
+
+    // Background work ended: the idle timer starts now, unless a turn or prompt is still holding the process.
+    const backgroundDone = (entry: Entry) =>
+      Effect.suspend(() => {
+        if (!entry.process || entry.active || entry.process.waiting || entry.process.session.background)
+          return Effect.void
+        return armIdle(entry)
+      })
     owners++
     yield* cancelHandover()
     yield* Effect.addFinalizer(() =>
@@ -171,6 +249,7 @@ export function registry() {
               yield* input.status.report({ type: "missing" })
               return yield* Effect.fail(new Error("Install Claude Code and run `claude auth login` first"))
             }
+            if (request.native) yield* makeRoom(entry, request.native.maxProcesses)
             const pending = PendingTools.make()
             const session = yield* attempt(async () =>
               ClaudeSession.start(
@@ -187,10 +266,31 @@ export function registry() {
                   pending,
                   persist: request.sessionID !== undefined,
                   resume: entry.record?.claudeSessionID,
+                  native: request.native,
                 }),
+                (busy) => {
+                  if (!busy) runFork(backgroundDone(entry))
+                },
               ),
             )
-            entry.process = { session, pending, model: request.model, effort: request.effort, launch: launch(request) }
+            entry.process = {
+              session,
+              pending,
+              model: request.model,
+              effort: request.effort,
+              launch: launch(request),
+              native: request.native,
+              release: request.native ? yield* retainLocation() : Effect.void,
+            }
+            if (request.native) {
+              const resume = entry.record?.claudeSessionID
+              yield* Effect.logInfo("claude-agent native session", {
+                sessionID: request.sessionID,
+                claudeSessionID: session.id,
+                ...(resume ? { resume } : {}),
+                settingSources: ClaudeQueryOptions.NATIVE_SETTING_SOURCES.join(","),
+              })
+            }
           }
           const process = entry.process
           const probe = yield* restore(
@@ -269,7 +369,8 @@ export function registry() {
       const waiting: string[] = []
 
       const emit = (message: SDKMessage) => {
-        if (message.type === "system" && message.subtype === "init" && request.tools.length > 0) {
+        // A native process has no OpenCode tool server.
+        if (message.type === "system" && message.subtype === "init" && request.tools.length > 0 && !request.native) {
           const connected = message.mcp_servers.some(
             (server) => server.name === "opencode" && server.status === "connected",
           )
@@ -480,11 +581,11 @@ export function registry() {
       if (request.sessionID) {
         const existing = entries.get(request.sessionID)
         if (existing) return existing
-        const entry: Entry = { lock: Semaphore.makeUnsafe(1) }
+        const entry: Entry = { lock: Semaphore.makeUnsafe(1), used: 0 }
         entries.set(request.sessionID, entry)
         return entry
       }
-      const entry: Entry = { lock: Semaphore.makeUnsafe(1) }
+      const entry: Entry = { lock: Semaphore.makeUnsafe(1), used: 0 }
       temporary.add(entry)
       return entry
     }
@@ -493,11 +594,13 @@ export function registry() {
       const connection = asked.connection && ClaudeQueryOptions.withoutDefaultFolder(asked.connection, input.io)
       const request = { ...asked, connection }
       const entry = entryFor(request)
+      entry.used = ++uses
       yield* entry.lock.withPermit(
         Effect.gen(function* () {
           if (entry.idle) {
             yield* Fiber.interrupt(entry.idle)
             entry.idle = undefined
+            entry.retiring = undefined
           }
           entry.active = yield* Effect.withFiber(Effect.succeed)
           const prepared = yield* prepare(entry, request)
