@@ -113,15 +113,12 @@ export async function endpoint(options: Options, dir: string, home: string): Pro
   return { url: `http://127.0.0.1:${port}`, password }
 }
 
-/** Every Claude session ID the server's sessions already carry, from one pass over `GET /api/session`. */
+/** Every Claude session ID the server's sessions carry or carried before they branched, from one pass over `GET /api/session`. */
 export async function held(client: OpenCodeClient) {
   const ids = new Set<string>()
   const page = async (cursor?: string): Promise<void> => {
     const response = await client.session.list(cursor ? { cursor } : { limit: PAGE })
-    for (const session of response.data) {
-      const id = claudeSessionID(session.metadata)
-      if (id) ids.add(id)
-    }
+    for (const session of response.data) for (const id of claudeSessionIDs(session.metadata)) ids.add(id)
     const next = response.cursor.next
     if (next && response.data.length > 0) return page(next)
   }
@@ -129,11 +126,13 @@ export async function held(client: OpenCodeClient) {
   return ids
 }
 
-function claudeSessionID(metadata: unknown) {
-  if (!isRecord(metadata)) return
+// The chat's current Claude session and every one it used before it branched
+function claudeSessionIDs(metadata: unknown): string[] {
+  if (!isRecord(metadata)) return []
   const own = metadata[PROVIDER]
-  if (!isRecord(own) || typeof own.sessionID !== "string") return
-  return own.sessionID
+  if (!isRecord(own)) return []
+  const used = Array.isArray(own.sessionIDs) ? own.sessionIDs : []
+  return [own.sessionID, ...used].filter((id): id is string => typeof id === "string")
 }
 
 /** How long a location the server has just opened may answer with no models while its plugins load. */

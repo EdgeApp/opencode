@@ -510,6 +510,15 @@ describe("run (U20, U21)", () => {
     }
   })
 
+  test("a re-run skips the terminal session an imported chat started from after the chat branched", async () => {
+    // The chat branched to another Claude session, as an edit of an early message makes it; it lists both.
+    const branched = { "claude-agent": { sessionID: "branched", sessionIDs: [CLAUDE, 7, "branched"] } }
+    const client = {
+      session: { list: async () => ({ data: [{ id: "ses_i", metadata: branched }], cursor: {} }) },
+    } as unknown as Parameters<typeof ClaudeImport.held>[0]
+    expect([...(await ClaudeImport.held(client))].sort()).toEqual(["branched", CLAUDE].sort())
+  })
+
   test("reading each transcript's entrypoint leaves no file open", async () => {
     const dir = path.join(account, "projects", "-anywhere")
     await mkdir(dir, { recursive: true })

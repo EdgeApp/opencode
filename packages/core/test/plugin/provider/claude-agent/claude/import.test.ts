@@ -226,7 +226,8 @@ describe("imported terminal sessions", () => {
       yield* send(test.model, TestSessions.prompt("Remember the marker AMBER-FOX. Reply only with that marker."))
       const after = claudeSessionID(fake.runs[1]!)
       expect(after).not.toBe(before)
-      expect(store.data.get("session-a")).toEqual({ "claude-agent": { sessionID: after } })
+      // Every session the chat used stays named, so an import re-run skips the one it branched from.
+      expect(store.data.get("session-a")).toEqual({ "claude-agent": { sessionID: after, sessionIDs: [before, after] } })
 
       const failing = metadataStore()
       const broken = yield* TestSessions.start(fake, TestSessions.storage(), NATIVE, undefined, undefined, {

@@ -561,7 +561,8 @@ export function registry() {
     )
 
     // Every native chat names its Claude session in the OpenCode session's metadata, merged into what is there, when it
-    // opens, forks or branches to another Claude session; `opencode claude import` skips the sessions named there.
+    // opens, forks or branches to another Claude session. A branch also lists every session the chat used before in
+    // `sessionIDs`, current last, so `opencode claude import` skips each of them, an imported terminal session too.
     const recordClaudeSession = Effect.fn("ClaudeSessions.recordClaudeSession")(function* (
       sessionID: string,
       claudeSessionID: string,
@@ -573,7 +574,12 @@ export function registry() {
       const current = metadata[NOTICE_KEY]
       const own = typeof current === "object" && current !== null && !Array.isArray(current) ? current : {}
       if ("sessionID" in own && own.sessionID === claudeSessionID) return
-      yield* write(sessionID, { ...metadata, [NOTICE_KEY]: { ...own, sessionID: claudeSessionID } })
+      const listed = "sessionIDs" in own && Array.isArray(own.sessionIDs) ? own.sessionIDs : []
+      const earlier = [...listed, ...("sessionID" in own ? [own.sessionID] : [])].filter(
+        (id): id is string => typeof id === "string" && id !== claudeSessionID,
+      )
+      const used = earlier.length > 0 ? { sessionIDs: [...new Set(earlier), claudeSessionID] } : {}
+      yield* write(sessionID, { ...metadata, [NOTICE_KEY]: { ...own, sessionID: claudeSessionID, ...used } })
     }, Effect.catch((error) => Effect.logWarning("claude-agent native session metadata", error)))
 
     const open = Effect.fn("ClaudeSessions.open")(function* (entry: Entry, request: Request) {
