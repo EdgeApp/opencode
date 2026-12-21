@@ -33,6 +33,12 @@ export class MessageNotFoundError extends Schema.TaggedError<MessageNotFoundErro
   messageID: SessionMessage.ID,
 }) {}
 
+/** A plugin refused to stage the revert, such as for a provider whose own history cannot be rewound. */
+export class RevertRefusedError extends Schema.TaggedError<RevertRefusedError>()("Session.RevertRefusedError", {
+  sessionID: SessionSchema.ID,
+  message: Schema.String,
+}) {}
+
 export class ForkEmptyError extends Schema.TaggedError<ForkEmptyError>()("Session.ForkEmptyError", {
   sessionID: SessionSchema.ID,
 }) {
