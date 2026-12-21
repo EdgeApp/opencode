@@ -93,6 +93,7 @@ export const request = (bridge: Bridge, toolName: string, input: Record<string, 
       // The dock shows an unmapped tool's top-level input as argument lines, as for MCP calls.
       metadata: described.mapped ? { [Provider.ID.claudeAgent]: claude } : { [Provider.ID.claudeAgent]: claude, input },
     }),
+    toolName,
     input,
     options,
   )
@@ -102,13 +103,18 @@ export const request = (bridge: Bridge, toolName: string, input: Record<string, 
 // (a defect from OpenCode, so it ends the step) stops Claude's turn.
 const answer = (
   assert: Effect.Effect<void, { readonly message: string }>,
+  toolName: string,
   input: Record<string, unknown>,
   options: Options,
 ) =>
   assert.pipe(
     Effect.exit,
     Effect.map((exit): PermissionResult => {
-      if (Exit.isSuccess(exit)) return { behavior: "allow", updatedInput: input }
+      if (Exit.isSuccess(exit)) {
+        // Accepting a plan leaves plan mode, as Claude Code's own prompt does, with the mode change it suggested.
+        const modes = toolName === "ExitPlanMode" ? options.suggestions?.filter((item) => item.type === "setMode") : []
+        return { behavior: "allow", updatedInput: input, ...(modes?.length ? { updatedPermissions: modes } : {}) }
+      }
       const failure = Cause.findErrorOption(exit.cause)
       if (Option.isSome(failure)) return { behavior: "deny", message: failure.value.message }
       // A subagent's calls never reach OpenCode's stream, so only the chat's own are remembered.

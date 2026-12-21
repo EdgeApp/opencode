@@ -110,6 +110,27 @@ describe("native permission prompts", () => {
     }
   })
 
+  test("accepting a plan passes back the mode change Claude Code suggested, so it leaves plan mode", async () => {
+    const leave: PermissionUpdate[] = [
+      ...suggestions,
+      { type: "setMode", mode: "acceptEdits", destination: "session" },
+    ]
+    const accepted = fake()
+    const plan = { plan: "1. Do it" }
+    expect(await accepted.canUseTool("ExitPlanMode", plan, { ...options(), suggestions: leave })).toEqual({
+      behavior: "allow",
+      updatedInput: plan,
+      updatedPermissions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }],
+    })
+    // Other tools keep Claude Code's suggestions for an "always" saved through OpenCode's prompt.
+    expect(await accepted.canUseTool("Bash", { command: "ls" }, { ...options(), suggestions: leave })).toEqual({
+      behavior: "allow",
+      updatedInput: { command: "ls" },
+    })
+    // With no mode change suggested, the plan is accepted as asked.
+    expect(await accepted.canUseTool("ExitPlanMode", plan, options())).toEqual({ behavior: "allow", updatedInput: plan })
+  })
+
   test("feedback or a deny rule denies with its reason, and a plain rejection stops Claude's turn", async () => {
     const corrected = fake({ outcome: Effect.fail(new Tool.Error({ message: "Use notes.txt instead" })) })
     expect(await corrected.canUseTool("Write", { file_path: "/tmp/project/a.txt" }, options())).toEqual({
