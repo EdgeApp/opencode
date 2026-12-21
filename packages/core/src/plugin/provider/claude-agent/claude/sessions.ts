@@ -289,9 +289,9 @@ export function registry() {
   }, Effect.uninterruptible)
 
   // Background work Claude started (shells, monitors, wake-ups) or a turn Claude is running keeps its process past an
-  // early retirement (the process cap, a finished subagent); the timer is armed again when that work ends. A full idle
-  // period since the chat last ran stops the process whatever it still runs, so a shell that never exits (a dev
-  // server, `tail -f`) cannot keep it, and the location it holds, forever.
+  // early retirement (the process cap, a finished subagent); the full idle timer takes over again then, and is armed
+  // afresh when that work ends. A full idle period stops the process whatever it still runs, so a shell that never
+  // exits (a dev server, `tail -f`) cannot keep it, and the location it holds, forever.
   const armIdle = Effect.fn("ClaudeSessions.armIdle")(function* (entry: Entry, delay = idleDelay(entry)) {
     if (entry.idle) yield* Fiber.interrupt(entry.idle)
     entry.idle = yield* Effect.sleep(delay).pipe(
@@ -301,7 +301,9 @@ export function registry() {
             const session = entry.process?.session
             if (delay > 0 || (!session?.background && !session?.ownTurn)) return stop(entry)
             entry.retiring = undefined
-            return Effect.void
+            // This fiber is the entry's timer: forget it so arming the full one does not interrupt it.
+            entry.idle = undefined
+            return armIdle(entry)
           }),
         ),
       ),

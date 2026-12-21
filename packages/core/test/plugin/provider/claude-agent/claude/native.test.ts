@@ -389,6 +389,34 @@ describe("Claude native processes", () => {
     }),
   )
 
+  it.effect("a retired process whose background shell never exits still stops after a full idle period", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup(),
+        FakeClaude.expectTurn(),
+        FakeClaude.expectInterrupt(),
+      ])
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE)
+      yield* TestSessions.reply(test.model, first)
+      const run = claude.runs[0]!
+      const state = isClosed(run)
+      // A dev server: its shell never ends, so no background change ever arms the timer again.
+      yield* Effect.promise(() => run.send(backgroundTasks([{ id: "server" }])))
+      yield* settle
+      // A finished subagent chat is retired early, which replaces the full timer.
+      yield* test.sessions.retire("session-a")
+      yield* settle
+      expect(state.closed).toBe(false)
+      yield* TestClock.adjust(7 * DAY - 1)
+      yield* settle
+      expect(state.closed).toBe(false)
+      yield* TestClock.adjust(1)
+      yield* Effect.promise(() => run.closed)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
   it.effect("over maxProcesses, the least recently used idle process stops and its chat resumes later", () =>
     Effect.gen(function* () {
       const claude = FakeClaude.make(
