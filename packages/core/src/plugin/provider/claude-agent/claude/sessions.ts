@@ -311,7 +311,11 @@ export function registry() {
   // early retirement (the process cap, a finished subagent); the full idle timer takes over again then, and is armed
   // afresh when that work ends. A full idle period stops the process whatever it still runs, so a shell that never
   // exits (a dev server, `tail -f`) cannot keep it, and the location it holds, forever.
-  const armIdle = Effect.fn("ClaudeSessions.armIdle")(function* (entry: Entry, delay = idleDelay(entry)) {
+  // Typed, since a skipped early retirement arms the full timer through it again.
+  const armIdle: (entry: Entry, delay?: number) => Effect.Effect<void> = Effect.fn("ClaudeSessions.armIdle")(function* (
+    entry: Entry,
+    delay = idleDelay(entry),
+  ) {
     if (entry.idle) yield* Fiber.interrupt(entry.idle)
     entry.idle = yield* Effect.sleep(delay).pipe(
       Effect.andThen(
