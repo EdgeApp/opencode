@@ -85,6 +85,13 @@ const Handlers = Runtime.handlers(Commands, {
     update: () => import("./commands/handlers/plugin/update"),
     remove: () => import("./commands/handlers/plugin/remove"),
   },
+  claude: {
+    accounts: {
+      install: () => import("./commands/handlers/claude/accounts/install"),
+      list: () => import("./commands/handlers/claude/accounts/list"),
+      uninstall: () => import("./commands/handlers/claude/accounts/uninstall"),
+    },
+  },
   models: () => import("./commands/handlers/models"),
   stats: () => import("./commands/handlers/stats"),
   mini: () => import("./commands/handlers/mini"),
