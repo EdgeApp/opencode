@@ -5,7 +5,10 @@ import { AISDK } from "@opencode/core/aisdk"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import type { ClaudeIO } from "@opencode/core/plugin/provider/claude-agent/claude/io"
+import { ClaudeAccounts } from "@opencode/core/plugin/provider/claude-agent/claude/accounts"
 import { ClaudeSessions } from "@opencode/core/plugin/provider/claude-agent/claude/sessions"
+import { ClaudeAgentLanguageModel } from "@opencode/core/plugin/provider/claude-agent/language-model/claude-agent-language-model"
+import { ClaudeSessionHooks } from "@opencode/core/plugin/provider/claude-agent/session"
 import { RequestKind } from "@opencode/core/plugin/provider/claude-agent/language-model/request-kind"
 import { ClaudeSystemPrompt } from "@opencode/core/plugin/provider/claude-agent/language-model/system-prompt"
 import { ClaudeIntegration } from "@opencode/core/plugin/provider/claude-agent/integration"
@@ -27,6 +30,7 @@ import { ID, make } from "@opencode/core/plugin/provider/claude-agent/index"
 import { Provider } from "@opencode/core/provider"
 import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionMessage } from "@opencode/core/session/message"
 import { describe, expect } from "bun:test"
 import { Effect, Option } from "effect"
 import os from "node:os"
@@ -281,6 +285,34 @@ describe("ClaudeAgentPlugin models", () => {
       expect(find(models, "work").limit.context).toBe(432_000)
       expect(find(models, "haiku").limit.context).toBe(432_000)
       expect(find(models, "custom").limit.context).toBe(1_000_000)
+    }),
+  )
+
+  it.live("gives native models no context window, so Claude Code alone compacts, and keeps the window otherwise", () =>
+    Effect.gen(function* () {
+      const store = yield* storage
+      yield* store.set("models", {
+        models: [
+          { id: "opus", name: "Opus", efforts: [], contextWindow: 1_000_000 },
+          { id: "haiku", name: "Haiku", efforts: [], contextWindow: 200_000 },
+        ],
+      })
+      yield* connect
+      yield* addPlugin(FakeIO.make({ claude: FakeClaude.make([]) }))
+      const before = yield* claudeModels
+      expect(find(before, "opus").limit.context).toBe(1_000_000)
+      expect(find(before, "haiku").limit.context).toBe(200_000)
+      const providers = yield* Provider.Service
+      yield* providers.transform((editor) => {
+        editor.update(ClaudeProvider.ID, (provider) => {
+          provider.settings = { harness: "native" }
+        })
+      })
+      const native = yield* claudeModels
+      expect(native.map((model) => model.limit.context)).toEqual(native.map(() => 0))
+      expect(native.length).toBeGreaterThan(0)
+      // Output limits stay as they were.
+      expect(find(native, "opus").limit.output).toBe(find(before, "opus").limit.output)
     }),
   )
 
@@ -751,6 +783,107 @@ describe("ClaudeAgentPlugin session hooks", () => {
       // Branches keep the chat's tools, as they do today.
       const generate = yield* hooks.trigger("session", "generate", { ...hookEvent(session.id), tools })
       expect(Object.keys(generate.tools)).toEqual(["read"])
+    }),
+  )
+
+  it.live("streams the turn Claude started on its own for its notice's step in native mode", () =>
+    Effect.gen(function* () {
+      yield* addPlugin(FakeIO.make({ claude: FakeClaude.make([]) }))
+      yield* addAgents
+      const hooks = yield* PluginHooks.Service
+      const providers = yield* Provider.Service
+      const session = yield* newSession
+      const notice = {
+        ...Message.make({ role: "user", content: "Background command finished" }),
+        metadata: { [ClaudeSessions.NOTICE_KEY]: { claudeTurn: "turn-uuid" }, source: "shell" },
+      }
+      const messages = [Message.make({ role: "user", content: "Start it" }), notice]
+      const opencode = yield* hooks.trigger("session", "context", { ...hookEvent(session.id), messages })
+      expect(opencode.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]).toBeUndefined()
+      yield* providers.transform((editor) => {
+        editor.update(ClaudeProvider.ID, (provider) => {
+          provider.settings = { harness: "native" }
+        })
+      })
+      const native = yield* hooks.trigger("session", "context", { ...hookEvent(session.id), messages })
+      expect(native.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]).toBe("turn-uuid")
+      // A prompt after the notice is sent as usual.
+      const later = yield* hooks.trigger("session", "context", {
+        ...hookEvent(session.id),
+        messages: [...messages, Message.make({ role: "user", content: "And then?" })],
+      })
+      expect(later.options[ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]).toBeUndefined()
+    }),
+  )
+
+  it.live("refuses undo in native mode with the fork hint, and leaves it to OpenCode otherwise", () =>
+    Effect.gen(function* () {
+      yield* addPlugin(FakeIO.make({ claude: FakeClaude.make([]) }))
+      const hooks = yield* PluginHooks.Service
+      const providers = yield* Provider.Service
+      const session = yield* newSession
+      const event = { sessionID: session.id, model: haiku, messageID: SessionMessage.ID.make("msg_undo") }
+      expect((yield* hooks.trigger("session", "experimental.revert", { ...event })).refuse).toBeUndefined()
+      yield* providers.transform((editor) => {
+        editor.update(ClaudeProvider.ID, (provider) => {
+          provider.settings = { harness: "native" }
+        })
+      })
+      expect((yield* hooks.trigger("session", "experimental.revert", { ...event })).refuse).toBe(
+        ClaudeSessionHooks.REVERT_REFUSAL,
+      )
+      // Another provider's session is not the plugin's to refuse.
+      const other = Model.Ref.make({ providerID: Provider.ID.anthropic, id: Model.ID.make("claude-sonnet-5-5") })
+      expect((yield* hooks.trigger("session", "experimental.revert", { ...event, model: other })).refuse).toBeUndefined()
+    }),
+  )
+
+  it.live("compacts a native chat with /compact and takes Claude's summary, and leaves default mode to OpenCode", () =>
+    Effect.gen(function* () {
+      const compact = FakeClaude.expectTurn({ recording: "native-compact", index: 1 })
+      const claude = FakeClaude.make(
+        [
+          FakeClaude.expectStartup({ recording: "native-compact" }),
+          {
+            ...compact,
+            replies: compact.replies.map((message) =>
+              message.type === "result" ? { ...message, result: "Not the summary" } : message,
+            ),
+          },
+          FakeClaude.expectInterrupt(),
+        ],
+        { probes: true },
+      )
+      const registry = yield* addPlugin(FakeIO.make({ claude }))
+      yield* addAgents
+      const hooks = yield* PluginHooks.Service
+      const providers = yield* Provider.Service
+      const session = yield* newSession
+      const opencode = yield* hooks.trigger("session", "compaction", { ...hookEvent(session.id) })
+      expect(opencode.result).toBeUndefined()
+      expect(claude.runs).toHaveLength(0)
+      // With two account folders, the chat compacts in the one its turns last ran in.
+      const folders = [path.resolve("/claude-a"), path.resolve("/claude-b")]
+      yield* (yield* storage).set(ClaudeAccounts.key(session.id), folders[1]!)
+      yield* providers.transform((editor) => {
+        editor.update(ClaudeProvider.ID, (provider) => {
+          provider.settings = { harness: "native", configDir: folders }
+        })
+      })
+      const native = yield* hooks.trigger("session", "compaction", { ...hookEvent(session.id) })
+      const summary = FakeClaude.expectTurn({ recording: "native-compact", index: 1 }).replies.find(
+        (message) => message.request?.subtype === "hook_callback",
+      ).request.input.compact_summary
+      // Claude's summary without its <summary> wrapper
+      expect(native.result).toEqual({ summary: ClaudeSessions.summaryText(summary) })
+      expect(native.result?.summary).not.toContain("<summary>")
+      const chat = claude.runs.find((run) => run.args.includes("--include-partial-messages"))!
+      expect(chat.received.filter((message) => message.type === "user").map((message) => message.message.content)).toEqual([
+        "/compact",
+      ])
+      expect(chat.env.CLAUDE_CONFIG_DIR).toBe(folders[1])
+      yield* registry.close()
+      claude.check()
     }),
   )
 })

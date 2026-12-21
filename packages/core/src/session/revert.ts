@@ -5,10 +5,12 @@ import { Effect } from "effect"
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import { Instance } from "../instance/service.js"
+import { PluginHooks } from "../plugin/hooks.js"
+import { Plugin } from "../plugin/service.js"
 import { RelativePath } from "../schema.js"
 import { Snapshot } from "../snapshot.js"
 import { SessionEvent } from "./event.js"
-import { MessageNotFoundError } from "./error.js"
+import { MessageNotFoundError, RevertRefusedError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionHistory } from "./history.js"
@@ -38,6 +40,18 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
       messageID: input.messageID,
       files: revertFiles,
     })
+    // A plugin can refuse the revert before anything is captured, cancelled or restored, as a provider's plugin does for
+    // its model's sessions. A cold Location activates its plugins asynchronously, so a session with a model waits for
+    // them: an undo staged as the server starts is refused too. A session with no model has no provider to refuse it.
+    if (input.session.model !== undefined) yield* Plugin.awaitActivation
+    const hooks = yield* PluginHooks.Service
+    const event = yield* hooks.trigger("session", "experimental.revert", {
+      sessionID: input.session.id,
+      model: input.session.model,
+      messageID: input.messageID,
+    })
+    if (event.refuse !== undefined)
+      return yield* new RevertRefusedError({ sessionID: input.session.id, message: event.refuse })
     if (input.beforeRestore !== undefined) yield* input.beforeRestore
     const snapshot = yield* Snapshot.Service
     const original = revertFiles

@@ -28,6 +28,7 @@ import {
   ServiceUnavailableError,
   SessionBusyError,
   SessionNotFoundError,
+  SessionRevertRefusedError,
   SkillLoadError,
   SkillNotFoundError,
   UnknownError,
@@ -547,7 +548,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         params: { sessionID: Session.ID },
         payload: Schema.Struct({ messageID: SessionMessage.ID, files: Schema.Boolean.pipe(Schema.optional) }),
         success: Schema.Struct({ data: Session.Revert }),
-        error: [MessageNotFoundError, SessionNotFoundError, SessionBusyError, UnknownError],
+        error: [MessageNotFoundError, SessionNotFoundError, SessionBusyError, SessionRevertRefusedError, UnknownError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(

@@ -121,7 +121,8 @@ describe("Claude native harness", () => {
       expect(init.systemPrompt).toBeUndefined()
       expect(init.appendSystemPrompt).toBeUndefined()
       expect(init.sdkMcpServers).toBeUndefined()
-      expect(init.hooks).toBeUndefined()
+      // Only the PostCompact callback, which records Claude's compactions in OpenCode
+      expect(Object.keys(init.hooks)).toEqual(["PostCompact"])
       expect(JSON.stringify(run.received)).not.toContain("OPENCODE-INSTRUCTIONS")
       expect(run.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBeUndefined()
       expect(run.env.CLAUDE_CODE_ENTRYPOINT).toBe("opencode")

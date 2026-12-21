@@ -337,3 +337,75 @@ describe("history reconciliation", () => {
     ])
   })
 })
+
+describe("history after Claude compacts", () => {
+  const checkpointMessage = (summary: string) =>
+    user(`<conversation-checkpoint>\nRecord.\n\n<summary>\n${summary}\n</summary>\n</conversation-checkpoint>`)
+  const ids = (prompt: LanguageModelV3Prompt, prefix: string, previous: readonly { hash: string }[] = []) =>
+    Fingerprint.groups(prompt, previous.length ? previous : undefined).map((group, i) => ({
+      hash: group.hash,
+      claudeMessageID: `${prefix}-${i}`,
+    }))
+  // Two turns, a compaction, then one turn on the compacted segment
+  const before = [...past, user("Second"), assistant("Two")]
+  const first = ids(before, "a")
+  const marker = checkpointMessage("Earlier turns")
+  const checkpoint = { hash: Fingerprint.groups([marker])[0]!.hash, claudeMessageID: "summary" }
+  const after = [marker, user("Third"), assistant("Three")]
+  const second = ids(after, "b", [checkpoint]).slice(1)
+  const compacted = {
+    claudeSessionID: "claude-a",
+    history: [...first, checkpoint, ...second],
+    compactions: [4],
+  }
+
+  test("a prompt from the checkpoint is compared with the current segment, and its input never folds into it", () => {
+    expect(SyncDecision.decide([...after, user("Next")], compacted)).toEqual({ kind: "continue", start: 3 })
+    // Just after the compaction was recorded, the checkpoint group alone is the segment.
+    const fresh = { ...compacted, history: [...first, checkpoint] }
+    expect(SyncDecision.decide([marker, user("Third")], fresh)).toEqual({ kind: "continue", start: 1 })
+    // A prompt from the first message no longer lines up with the record.
+    expect(SyncDecision.decide([...before, user("Next")], compacted).kind).not.toBe("continue")
+    // Another summary is a different segment.
+    expect(SyncDecision.decide([checkpointMessage("Other"), user("Next")], compacted).kind).toBe("fresh")
+  })
+
+  test("a fork point on either side of the compaction keeps the segments inside the forked history", () => {
+    // Before the compaction: the prompt runs from the first message.
+    const early = SyncDecision.boundary([...past, user("Fork here")], compacted)
+    expect(early).toEqual({ messageID: "a-1", start: 2, history: first.slice(0, 2) })
+    // After it: the prompt starts at the checkpoint message followed by a user message.
+    const late = SyncDecision.boundary([...after, user("Fork here")], compacted)
+    expect(late).toEqual({
+      messageID: "b-2",
+      start: 3,
+      history: compacted.history.slice(0, 7),
+      compactions: [4],
+    })
+    // At the checkpoint group itself
+    expect(SyncDecision.boundary([marker, user("Fork here")], compacted)).toMatchObject({
+      messageID: "summary",
+      compactions: [4],
+    })
+    expect(SyncDecision.boundary([checkpointMessage("Other"), user("Fork here")], compacted)).toBeUndefined()
+  })
+
+  test("a rebuilt record keeps every checkpoint before the compaction with its Claude message ID", () => {
+    const prompt = [...after, user("Fourth")]
+    const history = Checkpoints.build({
+      prompt,
+      previous: compacted,
+      userID: "new-user",
+      reply: [{ type: "text", text: "Four" }],
+      messageID: "new-reply",
+      toolMessages: new Map(),
+    })
+    expect(history.slice(0, 7)).toEqual(compacted.history)
+    expect(history.slice(7).map((checkpoint) => checkpoint.claudeMessageID)).toEqual(["new-user", "new-reply"])
+    const record = { ...compacted, history }
+    expect(SyncDecision.decide([...prompt, assistant("Four"), user("Fifth")], record)).toEqual({
+      kind: "continue",
+      start: 5,
+    })
+  })
+})

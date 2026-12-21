@@ -9,6 +9,9 @@ const Record = Schema.Struct({
   history: Schema.optional(Schema.Array(Checkpoint)),
   // After cancellation, Claude owns the partial reply; history ends at the input it received.
   interrupted: Schema.optional(Schema.Boolean),
+  // Index in `history` of the checkpoint group each Claude compaction starts. A prompt OpenCode builds after a
+  // compaction starts there, so it lines up with that segment of the history, not with the history from index 0.
+  compactions: Schema.optional(Schema.Array(Schema.Number)),
 })
 export type Record = typeof Record.Type
 
@@ -34,6 +37,18 @@ export function make(storage: Storage) {
       for (const entry of folders.entries) yield* storage.remove(entry.key)
     }),
   }
+}
+
+// Where each segment of the history starts: index 0, then each compaction's checkpoint group.
+export function segments(record?: Record) {
+  return [0, ...(record?.compactions ?? [])]
+}
+
+// The segment a prompt built now lines up with: the one after the latest compaction.
+export function current(record?: Record) {
+  const start = record?.compactions?.at(-1)
+  // A segment that starts at a checkpoint group is the user-group prefix, so the input after it does not fold into it.
+  return { start: start ?? 0, history: record?.history?.slice(start ?? 0) ?? [], checkpoint: start !== undefined }
 }
 
 // Each Claude config folder has its own transcripts, so a chat keeps one record per folder.
