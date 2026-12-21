@@ -59,6 +59,7 @@ import { ModelsDev } from "../models-dev.js"
 import { Mcp } from "../mcp/index.js"
 import { Npm } from "@opencode/util/npm"
 import { Permission } from "../permission.js"
+import { PermissionSaved } from "../permission/saved.js"
 import { Reference } from "../reference.js"
 import { WebSearch } from "../websearch.js"
 import { Ripgrep } from "../ripgrep.js"
@@ -187,6 +188,7 @@ const nodes = [
   Mcp.node,
   Npm.node,
   Permission.node,
+  PermissionSaved.node,
   Form.node,
   ProviderRefresh.node,
   Reference.node,
