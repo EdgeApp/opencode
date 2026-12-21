@@ -232,13 +232,12 @@ describe("convert (U19)", () => {
         user("i1", [{ type: "text", text: "[Request interrupted by user]" }]),
         user("c1", "<command-name>/model</command-name>\n<command-message>model</command-message>"),
         user("c2", "<local-command-stdout>Set model to opus</local-command-stdout>"),
-        user("s1", "This session is being continued from a previous conversation.", { isCompactSummary: true }),
         user("p1", [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }]),
         reply("a2", "A red square."),
       ],
       { model: "opus", time: 1, id: ids() },
     )
-    expect(messages.map((message) => (message.type === "user" ? `user: ${message.text}` : "assistant"))).toEqual([
+    expect(messages.map((message) => (message.type === "user" ? `user: ${message.text}` : message.type))).toEqual([
       "user: Use the skill",
       "assistant",
       "user: [Image]",
@@ -248,6 +247,40 @@ describe("convert (U19)", () => {
     expect(last?.type === "assistant" && last.content).toEqual([
       { type: "text", text: "A red square.", native: { sessionID: CLAUDE, messageID: "a2" } },
     ])
+  })
+
+  test("a compacted session's chain opens with Claude's summary, imported as a compaction ahead of the later turns", () => {
+    const messages = ClaudeImport.convert(
+      [
+        {
+          type: "user",
+          uuid: "s1",
+          session_id: CLAUDE,
+          parent_tool_use_id: null,
+          message: { role: "user", content: "This session is being continued.\n\nSummary:\n1. The code word is MANGO." },
+          isCompactSummary: true,
+          ...at("2026-12-20T11:00:00.000Z"),
+        },
+        { ...transcript()[0]!, uuid: "u2", message: { role: "user", content: "What was the code word?" } },
+        {
+          type: "assistant",
+          uuid: "a9",
+          session_id: CLAUDE,
+          parent_tool_use_id: null,
+          message: { role: "assistant", content: [{ type: "text", text: "MANGO" }] },
+        },
+      ],
+      { model: "opus", time: 1, id: ids() },
+    )
+    expect(messages.map((message) => message.type)).toEqual(["compaction", "user", "assistant"])
+    expect(messages[0]).toEqual({
+      id: expect.any(String),
+      type: "compaction",
+      status: "completed",
+      reason: "auto",
+      summary: "This session is being continued.\n\nSummary:\n1. The code word is MANGO.",
+      time: { created: Date.parse("2026-12-20T11:00:00.000Z") },
+    })
   })
 
   test("a title is the summary, else the first prompt, one line and at most 100 characters", () => {
@@ -687,6 +720,44 @@ describe("handler", () => {
         sessionID: CLAUDE,
         messageID: "6d0f8f1e-0000-4000-8000-000000000002",
       })
+    } finally {
+      api.handle.stop(true)
+      if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = saved
+    }
+  })
+
+  test("a compacted terminal session imports with Claude's summary of the turns before its compaction", async () => {
+    const api = server()
+    const saved = process.env.CLAUDE_CONFIG_DIR
+    try {
+      // A real transcript Claude Code wrote around a /compact, moved to this account and project.
+      const dir = path.join(account, "projects", project.replaceAll(/[^A-Za-z0-9]/g, "-"))
+      await mkdir(dir, { recursive: true })
+      const fixture = path.join(
+        import.meta.dir,
+        "../../../core/test/plugin/provider/claude-agent/fixtures/transcripts/compacted.jsonl",
+      )
+      const lines = (await Bun.file(fixture).text())
+        .trim()
+        .split("\n")
+        .map((line) => ({ ...JSON.parse(line), sessionId: CLAUDE, cwd: project, entrypoint: "cli" }))
+      await writeFile(path.join(dir, `${CLAUDE}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n")
+      const result = await capture(() =>
+        Effect.runPromise(
+          importHandler(input(account)).pipe(
+            Effect.provideService(Server, Option.some(`http://127.0.0.1:${api.port}`)),
+            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { OPENCODE_PASSWORD: PASSWORD } }))),
+          ),
+        ),
+      )
+      expect(result.err).toBe("")
+      const messages = api.imports[0].messages
+      // The chain starts at the summary; the turns before the compaction are in it, not lost.
+      expect(messages.map((message: { type: string }) => message.type)).toEqual(["compaction", "user", "assistant"])
+      expect(messages[0].summary).toStartWith("This session is being continued from a previous conversation")
+      expect(messages[0].summary).toContain("LANTERN")
+      expect(messages[1].text).toBe("What was the code word? Reply only with it.")
     } finally {
       api.handle.stop(true)
       if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR

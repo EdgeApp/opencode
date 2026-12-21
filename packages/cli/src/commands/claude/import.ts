@@ -219,6 +219,8 @@ type Input = { readonly [key: string]: JsonValue }
 
 export type Message =
   | { id: string; type: "user"; text: string; time: { created: number } }
+  // Claude's summary of the turns before its last compaction, shown as OpenCode shows a compaction it recorded
+  | { id: string; type: "compaction"; status: "completed"; reason: "auto"; summary: string; time: { created: number } }
   | {
       id: string
       type: "assistant"
@@ -233,7 +235,8 @@ export type Message =
  * A Claude Code transcript as OpenCode's messages: each prompt a user message, and everything Claude did for it one
  * assistant message of its text and its own tool calls with their results, as a live native chat records them. Each
  * text and tool part carries the Claude session and transcript message it came from, as the stream converter writes
- * them, so the chat resumes that session. Subagent traffic, thinking and tool-result-only turns are left out.
+ * them, so the chat resumes that session. A compacted session's chain starts at Claude's summary, which becomes a
+ * compaction holding it. Subagent traffic, thinking and tool-result-only turns are left out.
  */
 export function convert(
   transcript: readonly Transcript[],
@@ -265,11 +268,25 @@ export function convert(
         call.time = { ...call.time, ran: time, completed: time }
         if (reply) reply.time.completed = Math.max(reply.time.completed, time)
       }
-      if (entry.is_meta || entry.isCompactSummary) continue
       const content = blocks(entry.message)
       const text = content
         .flatMap((block) => (block.type === "text" && typeof block.text === "string" ? [block.text] : []))
         .join("\n")
+      // After a compaction the SDK's chain starts at Claude's summary: the turns it covers are not in the chain.
+      if (entry.isCompactSummary) {
+        reply = undefined
+        if (text.trim())
+          messages.push({
+            id: id(),
+            type: "compaction",
+            status: "completed",
+            reason: "auto",
+            summary: text,
+            time: { created: time },
+          })
+        continue
+      }
+      if (entry.is_meta) continue
       if (injected(text)) continue
       // An image or document sent without text is still a prompt, and Claude's answer is its own reply.
       const attached = content.some((block) => block.type === "image" || block.type === "document")

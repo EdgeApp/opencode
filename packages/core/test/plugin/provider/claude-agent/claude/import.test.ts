@@ -137,6 +137,46 @@ describe("imported terminal sessions", () => {
     }),
   )
 
+  it.effect("an imported compacted session, opening with Claude's summary, resumes that Claude session", () =>
+    Effect.gen(function* () {
+      const model = Schema.decodeUnknownSync(Model.Ref)({ providerID: "claude-agent", id: "haiku" })
+      // As `opencode claude import` writes a compacted session, the summary is a compaction, which OpenCode's history
+      // replay opens with as its checkpoint message.
+      const [checkpoint] = toLLMMessages(
+        [
+          Schema.decodeUnknownSync(SessionMessage.Info)({
+            id: "msg_compaction",
+            type: "compaction",
+            status: "completed",
+            reason: "auto",
+            summary: "This session is being continued.\n\nSummary:\n1. The code word is MANGO.",
+            time: { created: 1 },
+          }),
+        ],
+        model,
+      )
+      const text = checkpoint!.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+      expect(text).toContain("<conversation-checkpoint>")
+      const history: LanguageModelV3Prompt = [
+        imported()[0]!,
+        { role: "user", content: [{ type: "text", text }] },
+        ...imported().slice(1),
+      ]
+      const fake = FakeClaude.make([FakeClaude.expectStartup(), FakeClaude.expectTurn({ recording: "text-resume" })], {
+        stops: true,
+      })
+      const store = metadataStore()
+      const test = yield* TestSessions.start(fake, TestSessions.storage(), NATIVE, undefined, undefined, store.session)
+      yield* send(test.model, history)
+      expect(fake.runs).toHaveLength(1)
+      expect(fake.runs[0]!.args).toContain(`--resume=${IMPORTED}`)
+      expect(sentText(fake.runs[0]!)).toContain("What was the code word?")
+      expect(sentText(fake.runs[0]!)).not.toContain("The code word is MANGO")
+      expect((yield* SessionRecord.make(test.storage).get("session-a"))!.claudeSessionID).toBe(IMPORTED)
+      yield* test.registry.close()
+    }),
+  )
+
   it.effect("a request with no record and no Claude data starts a fresh session from the whole history", () =>
     Effect.gen(function* () {
       const fake = FakeClaude.make([FakeClaude.expectStartup(), FakeClaude.expectTurn()], { stops: true })
