@@ -33,9 +33,8 @@ export function build(input: {
     if (isLast && input.userID) claudeMessageID = input.userID
     history.push({ hash: group.hash, claudeMessageID })
   }
-  if (input.reply.length > 0) {
-    const replyGroup = Fingerprint.groups([{ role: "assistant", content: input.reply }])[0]!
-    history.push({ hash: replyGroup.hash, claudeMessageID: input.messageID })
-  }
+  // A native turn that ran tools and wrote no text has no visible reply, as OpenCode's replayed copy has none.
+  const replyGroup = Fingerprint.groups([{ role: "assistant", content: input.reply }])[0]
+  if (replyGroup) history.push({ hash: replyGroup.hash, claudeMessageID: input.messageID })
   return history
 }

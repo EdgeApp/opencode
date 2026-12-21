@@ -3,6 +3,7 @@ import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { Fingerprint } from "@opencode/core/plugin/provider/claude-agent/sync/fingerprint"
 import { SyncDecision } from "@opencode/core/plugin/provider/claude-agent/sync/decide"
 import { CatchUp } from "@opencode/core/plugin/provider/claude-agent/sync/catch-up"
+import { Checkpoints } from "@opencode/core/plugin/provider/claude-agent/sync/checkpoints"
 
 const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string): LanguageModelV3Prompt[number] => ({
@@ -11,6 +12,109 @@ const assistant = (text: string): LanguageModelV3Prompt[number] => ({
 })
 const past = [user("First marker"), assistant("COPPER-OTTER")]
 const record = { claudeSessionID: "claude-a", history: Fingerprint.groups(past) }
+
+// A native reply as OpenCode replays it: Claude Code's own calls and results inside the assistant message
+const nativeReply = (texts: readonly string[]): LanguageModelV3Prompt[number] => ({
+  role: "assistant",
+  content: texts.flatMap((text, i) => [
+    { type: "text" as const, text },
+    ...(i < texts.length - 1
+      ? [
+          {
+            type: "tool-call" as const,
+            toolCallId: `native-${i}`,
+            toolName: "read",
+            input: { path: `${i}.md` },
+            providerExecuted: true,
+          },
+          {
+            type: "tool-result" as const,
+            toolCallId: `native-${i}`,
+            toolName: "read",
+            output: { type: "text" as const, value: `file ${i}` },
+          },
+        ]
+      : []),
+  ]),
+})
+
+describe("Claude Code's own tool calls in history", () => {
+  test("hash as the reply's text alone, while OpenCode's own calls still count", () => {
+    const recorded = Fingerprint.groups([{ role: "assistant", content: [{ type: "text", text: "Reading.Done." }] }])
+    expect(Fingerprint.groups([nativeReply(["Reading.", "Done."])])).toEqual(recorded)
+    // A call OpenCode ran is part of the reply's hash.
+    const opencode: LanguageModelV3Prompt[number] = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Reading." },
+        { type: "tool-call", toolCallId: "a", toolName: "read", input: { path: "a" } },
+        { type: "text", text: "Done." },
+      ],
+    }
+    expect(Fingerprint.groups([opencode])[0]!.hash).not.toBe(recorded[0]!.hash)
+    // A reply of tool calls alone has nothing visible.
+    const silent: LanguageModelV3Prompt[number] = {
+      role: "assistant",
+      content: [
+        { type: "tool-call", toolCallId: "a", toolName: "read", input: { path: "a" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "a", toolName: "read", output: { type: "text", value: "A" } },
+      ],
+    }
+    expect(Fingerprint.groups([silent])).toEqual([])
+    const input = [user("Read the files"), silent, user("Next")]
+    expect(
+      SyncDecision.decide(input, { claudeSessionID: "claude-a", history: Fingerprint.groups(input.slice(0, 1)) }),
+    ).toEqual({
+      kind: "continue",
+      start: 2,
+    })
+  })
+
+  test("a recorded reply with no visible text adds no checkpoint", () => {
+    const input = [user("Read the files")]
+    const build = (reply: Parameters<typeof Checkpoints.build>[0]["reply"]) =>
+      Checkpoints.build({ prompt: input, reply, messageID: "reply-uuid", toolMessages: new Map() })
+    expect(build([{ type: "text", text: "" }])).toEqual([{ hash: Fingerprint.groups(input)[0]!.hash }])
+    expect(build([{ type: "text", text: "Done." }])).toHaveLength(2)
+  })
+
+  test("an interrupted native reply is Claude's own; one with an OpenCode call still needs its result", () => {
+    const input = [...past, user("Read the files")]
+    const saved = { claudeSessionID: "claude-a", history: Fingerprint.groups(input), interrupted: true }
+    expect(SyncDecision.decide([...input, nativeReply(["Reading.", "Do"]), user("Next")], saved)).toEqual({
+      kind: "continue",
+      start: 4,
+    })
+    const opencode: LanguageModelV3Prompt[number] = {
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: "a", toolName: "read", input: { path: "a" } }],
+    }
+    expect(SyncDecision.decide([...input, opencode, user("Next")], saved)).toEqual({ kind: "catch-up", start: 3 })
+  })
+
+  test("a fork point is not held by Claude Code's own call that has no stored result", () => {
+    const cut: LanguageModelV3Prompt[number] = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Reading." },
+        { type: "tool-call", toolCallId: "cut", toolName: "read", input: { path: "a" }, providerExecuted: true },
+      ],
+    }
+    const history = [...past, user("Read"), cut, user("Next")]
+    const saved = {
+      claudeSessionID: "source",
+      history: Fingerprint.groups(history).map((group, i) => ({ hash: group.hash, claudeMessageID: `uuid-${i}` })),
+    }
+    expect(SyncDecision.boundary(history, saved)?.messageID).toBe("uuid-3")
+    const opencode = { ...cut, content: [cut.content[0]!, { ...cut.content[1]!, providerExecuted: undefined }] }
+    const held = [...past, user("Read"), opencode as LanguageModelV3Prompt[number], user("Next")]
+    const heldSaved = {
+      claudeSessionID: "source",
+      history: Fingerprint.groups(held).map((group, i) => ({ hash: group.hash, claudeMessageID: `uuid-${i}` })),
+    }
+    expect(SyncDecision.boundary(held, heldSaved)?.messageID).toBe("uuid-2")
+  })
+})
 
 describe("history reconciliation", () => {
   test("an interrupted reply continues after the submitted input without hiding earlier edits or missed turns", () => {
