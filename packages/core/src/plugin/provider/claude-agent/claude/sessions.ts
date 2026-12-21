@@ -48,6 +48,8 @@ export interface Request {
   readonly prompt: LanguageModelV3Prompt
   readonly tools: readonly LanguageModelV3FunctionTool[]
   readonly emit: (message: SDKMessage) => void
+  // One of the step's streamed Claude turns ended before its last thing, its result withheld: a step has one finish.
+  readonly turnEnded?: () => void
   // Chat turns on a native-harness provider
   readonly native?: ClaudeQueryOptions.Native
   // The turns Claude started on its own whose notices this step carries, by the uuid of each turn's first message, oldest
@@ -817,6 +819,7 @@ export function registry() {
           yield* attempt(() =>
             session.readTurn(uuid, (message) => {
               if (last || message.type !== "result") emit(message)
+              else request.turnEnded?.()
             }),
           )
         }

@@ -830,6 +830,49 @@ describe("turns Claude starts on its own in native mode", () => {
     }),
   )
 
+  it.effect("a step that streams Claude's turn before a steered prompt marks where that turn ended", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 3 }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 2 }),
+        FakeClaude.expectInterrupt(),
+      ])
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      let ended = 0
+      const counted = yield* TestSessions.rotating(
+        {
+          ...test.accounts,
+          run: (request, dirs) =>
+            test.accounts.run(
+              {
+                ...request,
+                turnEnded: () => {
+                  ended++
+                  request.turnEnded?.()
+                },
+              },
+              dirs,
+            ),
+        },
+        NATIVE,
+      )
+      const model = spy(counted)
+      const started = yield* turn(model.model, [user(BACKGROUND!)])
+      const notice = yield* Effect.promise(() => ops.noticed)
+      expect(ended).toBe(0)
+      model.claudeTurn = ownFirst.uuid
+      model.claudeTurnInput = true
+      const step = yield* turn(model.model, [user(BACKGROUND!), ...reply(started), user(notice.text), user(RECALL!)])
+      expect(said(step)).toContain("LANTERN")
+      // Claude's own turn ended inside the step; the prompt's turn ends the step with its result.
+      expect(ended).toBe(1)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
   it.effect("a notification a model call inside OpenCode's turn read never labels a later turn of Claude's own", () =>
     Effect.gen(function* () {
       // The shell finishes before the turn's second model call, which reads its notification.
