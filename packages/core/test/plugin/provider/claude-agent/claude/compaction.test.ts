@@ -1104,6 +1104,170 @@ describe("turns Claude starts on its own in native mode", () => {
     }),
   )
 
+  // Turns of Claude's own past the process's unread buffer (MAX_UNREAD_TURNS, 8): the first prompt's turn, then
+  // `count` copies of it with fresh uuids, each finished. Returns the copies' first uuids.
+  const ownTurns = (run: FakeClaude.Run, count: number) =>
+    Effect.promise(async () => {
+      const firsts: string[] = []
+      for (let index = 0; index < count; index++) {
+        const ids = new Map<string, string>()
+        const fresh = (uuid: string) => ids.get(uuid) ?? ids.set(uuid, crypto.randomUUID()).get(uuid)!
+        for (const message of ownTurn) await run.send(message.uuid ? { ...message, uuid: fresh(message.uuid) } : message)
+        firsts.push(fresh(ownFirst.uuid))
+      }
+      await settle()
+      return firsts
+    })
+
+  // A step as the native context hook leaves it for these turns' notices
+  const ownStep = (
+    model: ClaudeAgentLanguageModel.Model,
+    prompt: LanguageModelV3Prompt,
+    turns: readonly string[],
+    input = false,
+  ) =>
+    Effect.promise(async () => {
+      const result = await model.doStream({
+        prompt,
+        headers: { [RequestKind.SESSION_HEADER]: "session-a", [RequestKind.HEADER]: "primary" },
+        providerOptions: {
+          "claude-agent": {
+            [ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]: [...turns],
+            ...(input ? { [ClaudeAgentLanguageModel.CLAUDE_TURN_INPUT_OPTION]: true } : {}),
+          },
+        },
+      })
+      return TestSessions.collect(result.stream)
+    })
+
+  // With `asks`, Claude then answers RECALL.
+  const startEvicted = Effect.fn(function* (count: number, asks = true) {
+    const claude = FakeClaude.make([
+      FakeClaude.expectStartup({ recording: RECORDING }),
+      FakeClaude.expectTurn({ recording: RECORDING, index: 3 }),
+      ...(asks ? [FakeClaude.expectTurn({ recording: RECORDING, index: 2 })] : []),
+      FakeClaude.expectInterrupt(),
+    ])
+    const ops = operations()
+    const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+    const model = spy(test.model)
+    const started = yield* turn(model.model, [user(BACKGROUND!)])
+    const notice = yield* Effect.promise(() => ops.noticed)
+    const run = claude.runs[0]!
+    const newer = yield* ownTurns(run, count)
+    expect(ops.notices).toHaveLength(count + 1)
+    // The prompt as OpenCode sends it once the first turn's notice was admitted
+    const prompt: LanguageModelV3Prompt = [
+      ...model.prompts[0]!,
+      { role: "assistant", content: [{ type: "text", text: said(started) }] },
+      { role: "user", content: [{ type: "text", text: notice.text }] },
+    ]
+    return { claude, test, run, prompt, newer }
+  })
+
+  it.effect("the step for a turn Claude evicted unread writes nothing to Claude and ends with one quiet finish", () =>
+    Effect.gen(function* () {
+      const { claude, test, run, prompt } = yield* startEvicted(8)
+      const before = yield* record(test.storage)
+      const parts = yield* ownStep(test.model, prompt, [ownFirst.uuid])
+      expect(userMessages(run)).toHaveLength(1)
+      expect(TestSessions.text(parts)).toBe("")
+      expect(parts.filter((part) => part.type === "error")).toEqual([])
+      expect(parts.filter((part) => part.type === "finish")).toMatchObject([
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "claude_turns_evicted" } },
+      ])
+      // No record: the step gave Claude nothing and streamed nothing.
+      expect(yield* record(test.storage)).toEqual(before)
+      // OpenCode drops the empty reply, so the next prompt lists the notice again; only the prompt reaches Claude.
+      const next = yield* ownStep(
+        test.model,
+        [...prompt, { role: "user", content: [{ type: "text", text: RECALL! }] }],
+        [ownFirst.uuid],
+        true,
+      )
+      expect(TestSessions.text(next)).toContain("LANTERN")
+      expect(claude.runs).toHaveLength(1)
+      expect(userMessages(run)).toHaveLength(2)
+      expect(userMessages(run).at(-1).message.content).toEqual([{ type: "text", text: RECALL }])
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  for (const count of [8, 19])
+    it.effect(`a prompt steered in after an evicted turn's notice goes to Claude alone (${count + 1} turns)`, () =>
+      Effect.gen(function* () {
+        // Past MAX_NOTICES (16) turns, the evicted turn's text is no longer among the newest notice texts.
+        const { claude, test, run, prompt } = yield* startEvicted(count)
+        const parts = yield* ownStep(
+          test.model,
+          [...prompt, { role: "user", content: [{ type: "text", text: RECALL! }] }],
+          [ownFirst.uuid],
+          true,
+        )
+        expect(TestSessions.text(parts)).toContain("LANTERN")
+        expect(userMessages(run)).toHaveLength(2)
+        expect(userMessages(run).at(-1).message.content).toEqual([{ type: "text", text: RECALL }])
+        const after = yield* record(test.storage)
+        expect(after.history!.at(-2)!.claudeMessageID).toBe(userMessages(run).at(-1).uuid)
+        yield* test.registry.close()
+        claude.check()
+      }),
+    )
+
+  it.effect("a chat moved to another Claude session after an eviction sends that session the evicted turn's notice", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make(
+        [
+          FakeClaude.expectStartup({ recording: RECORDING }),
+          FakeClaude.expectTurn({ recording: RECORDING, index: 3 }),
+          FakeClaude.expectStartup({ recording: RECORDING }),
+          FakeClaude.expectTurn({ recording: RECORDING, index: 2 }),
+        ],
+        { stops: true },
+      )
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      const model = spy(test.model)
+      const started = yield* turn(model.model, [user(BACKGROUND!)])
+      const notice = yield* Effect.promise(() => ops.noticed)
+      yield* ownTurns(claude.runs[0]!, 8)
+      // The first message was edited, so the chat starts a new Claude session that never saw the evicted turn.
+      const prompt: LanguageModelV3Prompt = [
+        { role: "user", content: [{ type: "text", text: `${BACKGROUND} (edited)` }] },
+        { role: "assistant", content: [{ type: "text", text: said(started) }] },
+        { role: "user", content: [{ type: "text", text: notice.text }] },
+        { role: "user", content: [{ type: "text", text: RECALL! }] },
+      ]
+      yield* ownStep(test.model, prompt, [ownFirst.uuid], true)
+      expect(claude.runs).toHaveLength(2)
+      const sent = userMessages(claude.runs[1]!)
+      expect(sent).toHaveLength(1)
+      expect(JSON.stringify(sent[0].message.content)).toContain(JSON.stringify(notice.text).slice(1, -1))
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("a step for an evicted turn and a buffered one streams the buffered turn and ends with its result", () =>
+    Effect.gen(function* () {
+      const { claude, test, run, prompt, newer } = yield* startEvicted(8, false)
+      const parts = yield* ownStep(
+        test.model,
+        [...prompt, { role: "user", content: [{ type: "text", text: "A newer notice" }] }],
+        [ownFirst.uuid, newer[0]!],
+      )
+      expect(TestSessions.text(parts)).toBe(ownText)
+      expect(parts.filter((part) => part.type === "error")).toEqual([])
+      expect(parts.filter((part) => part.type === "finish")).toMatchObject([
+        { type: "finish", finishReason: { unified: "stop" } },
+      ])
+      expect(userMessages(run)).toHaveLength(1)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
   test("nothing Claude sends between turns is kept, and a Claude-started turn's buffer goes once it is streamed", async () => {
     const claude = FakeClaude.make([
       FakeClaude.expectStartup({ recording: RECORDING }),

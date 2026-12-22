@@ -11,6 +11,9 @@ import { NativeQuestion } from "../tools/native-question.js"
 import { ToolNames } from "../tools/names.js"
 import { ClaudeAgentError } from "./claude-agent-error.js"
 
+// The raw finish reason of a step whose turns of Claude's own were all evicted unread
+export const EVICTED_FINISH = "claude_turns_evicted"
+
 // `native`: Claude Code runs its own tools, so its calls and results become provider-executed tool parts.
 export function make(tools: readonly LanguageModelV3FunctionTool[], native = false) {
   const usage = ClaudeUsage.make()
@@ -237,7 +240,23 @@ export function make(tools: readonly LanguageModelV3FunctionTool[], native = fal
     stopped = false
     return parts
   }
-  return Object.assign(convert, { endTurn })
+  // A step that streamed nothing ending it (its last turn of Claude's own was evicted unread) ends here. With nothing
+  // streamed, the reason is a tool-calls finish without a tool part: OpenCode's runner follows a stop with no visible
+  // output with a prompt asking for one, which would reach Claude.
+  const finish = (streamed: boolean): LanguageModelV3StreamPart[] => {
+    const parts: LanguageModelV3StreamPart[] = []
+    settleTurn(parts)
+    parts.push({
+      type: "finish",
+      finishReason: streamed
+        ? { unified: "stop", raw: undefined }
+        : { unified: "tool-calls", raw: EVICTED_FINISH },
+      usage: usage.snapshot(),
+      providerMetadata: finishMetadata(),
+    })
+    return parts
+  }
+  return Object.assign(convert, { endTurn, finish })
 }
 
 const dismissal = (toolCallId: string): LanguageModelV3StreamPart => ({

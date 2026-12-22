@@ -7701,6 +7701,17 @@ describe("SessionRunnerLLM", () => {
     })
   }
 
+  scenario("completes a step that ends with a tool-calls finish and no output", function* (s) {
+    // A native Claude step whose turns were evicted unread ends this way, so no continuation prompt reaches Claude.
+    yield* s.llm.push(TestLLM.toolCalls())
+
+    yield* s.runPrompt("Do the work")
+
+    expect(s.requests).toHaveLength(1)
+    expect(yield* s.context).toMatchObject([{ type: "user" }, Expected.assistant({ finish: "tool-calls" }, [])])
+    expect((yield* s.context).some((message) => message.type === "synthetic")).toBe(false)
+  })
+
   scenario("caps empty stop continuations and resets for new input", function* (s) {
     const empty = () =>
       TestLLM.stop(

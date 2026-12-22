@@ -11,6 +11,8 @@ interface Turn {
   readonly messages: SDKMessage[]
   wake?: () => void
   finished: boolean
+  // A step is streaming it, so eviction passes it over.
+  reading?: boolean
   // A turn Claude started on its own (a finished background task, a wake-up), keyed by its first message's uuid
   readonly claude?: string
 }
@@ -23,6 +25,9 @@ export interface Observer {
   readonly message?: (message: SDKMessage) => void
   // Native mode: Claude started a turn with no OpenCode prompt. Its messages wait for `readTurn`.
   readonly turn?: (first: SDKMessage & { readonly uuid: string }) => void
+  // Native mode: a finished turn of Claude's own went unread past `MAX_UNREAD_TURNS`. Claude answered it in the Claude
+  // session this process runs, `claudeSessionID`; no step streams it.
+  readonly evicted?: (uuid: string, claudeSessionID: string) => void
 }
 
 export type Interface = Awaited<ReturnType<typeof start>>
@@ -47,6 +52,8 @@ export async function start(
   native = false,
 ) {
   const { query } = await ClaudeSDK.load()
+  // The Claude session this process runs
+  const id = options.resume ?? options.sessionId!
   let input!: ReadableStreamDefaultController<SDKUserMessage>
   const prompt = new ReadableStream<SDKUserMessage>({
     start(controller) {
@@ -90,7 +97,7 @@ export async function start(
           claudeTurns.set(message.uuid, turn)
           for (const [uuid, unread] of claudeTurns) {
             if (claudeTurns.size <= MAX_UNREAD_TURNS) break
-            if (unread.finished) dropTurn(uuid)
+            if (unread.finished && !unread.reading) evict(uuid)
           }
           observer.turn?.(message)
         }
@@ -169,10 +176,12 @@ export async function start(
     return turn?.claude && !turn.finished ? turn.drained.promise : Promise.resolve()
   }
 
-  // Streams a turn Claude started on its own to its result, from its buffer and then as it arrives.
+  // Streams a turn Claude started on its own to its result, from its buffer and then as it arrives. Undefined when the
+  // turn has no buffer: evicted unread, or never known to this process.
   async function readTurn(uuid: string, emit: (message: SDKMessage) => void) {
     const active = claudeTurns.get(uuid)
     if (!active) return
+    active.reading = true
     try {
       return await read(active, emit, [])
     } finally {
@@ -186,6 +195,11 @@ export async function start(
     const active = claudeTurns.get(uuid)
     claudeTurns.delete(uuid)
     if (active) active.messages.length = 0
+  }
+
+  function evict(uuid: string) {
+    dropTurn(uuid)
+    observer.evicted?.(uuid, id)
   }
 
   async function readStep(
@@ -230,7 +244,7 @@ export async function start(
   }
 
   return {
-    id: options.resume ?? options.sessionId!,
+    id,
     ready,
     get ended() {
       return ended

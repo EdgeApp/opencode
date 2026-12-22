@@ -50,6 +50,9 @@ export interface Request {
   readonly emit: (message: SDKMessage) => void
   // One of the step's streamed Claude turns ended before its last thing, its result withheld: a step has one finish.
   readonly turnEnded?: () => void
+  // The step streamed nothing that ends it, so it ends with a finish of its own. `streamed` is false when none of its
+  // turns emitted anything.
+  readonly finish?: (streamed: boolean) => void
   // Chat turns on a native-harness provider
   readonly native?: ClaudeQueryOptions.Native
   // The turns Claude started on its own whose notices this step carries, by the uuid of each turn's first message, oldest
@@ -123,6 +126,10 @@ interface Entry {
   // The notice text admitted for each turn Claude started on its own, by the turn's first message, so the step that
   // streams the turn leaves its notice out of what it sends Claude
   readonly noticeTexts: Map<string, string>
+  // The notice texts of Claude's turns evicted unread, moved out of `noticeTexts` so newer turns never push them out,
+  // with the Claude session that answered each. A step carrying one leaves its notice out of what it sends that
+  // session. Another Claude session never saw the turn, so it is sent the notice.
+  readonly evictedTexts: Map<string, { readonly text: string; readonly claudeSessionID: string }>
   // Tool use IDs of subagent calls Claude waits on, whose notifications belong to the turn that made them
   readonly subagents: Set<string>
   // The Claude session the entry's record was forked from, for the next session log line
@@ -177,6 +184,7 @@ export function summaryText(summary: string) {
 // Bounds what is kept from messages that arrive between turns over a process's 7-day life.
 const MAX_NOTICES = 16
 const MAX_SHELLS = 64
+const MAX_EVICTED = 64
 // Claude Code's subagent tool, `Agent` (formerly `Task`)
 const SUBAGENT_TOOLS = new Set(["Agent", "Task"])
 const COMPACT_BOUNDARY_MS = 5_000
@@ -548,6 +556,15 @@ export function registry() {
       return notices
     }
 
+    // A turn of Claude's own went unread past the process's buffer. Its notice text is still among the newest kept.
+    const evictText = (entry: Entry, uuid: string, claudeSessionID: string) => {
+      const text = entry.noticeTexts.get(uuid)
+      entry.noticeTexts.delete(uuid)
+      if (text === undefined) return
+      entry.evictedTexts.set(uuid, { text, claudeSessionID })
+      if (entry.evictedTexts.size > MAX_EVICTED) entry.evictedTexts.delete(entry.evictedTexts.keys().next().value!)
+    }
+
     // Claude started a turn of its own, for a finished background task or a wake-up. OpenCode admits a notice for it,
     // and the step it runs streams Claude's turn instead of sending a prompt.
     const claudeStarted = Effect.fn("ClaudeSessions.claudeStarted")(function* (
@@ -662,6 +679,7 @@ export function registry() {
                   turn: native
                     ? (first) => runFork(claudeStarted(entry, sessionID, first, takeNotices(entry)))
                     : undefined,
+                  evicted: native ? (uuid, claudeSessionID) => evictText(entry, uuid, claudeSessionID) : undefined,
                 },
                 request.native !== undefined,
               ),
@@ -759,16 +777,24 @@ export function registry() {
       let content = yield* attemptSync(() => build(prompt))
       const live = yield* open(entry, request)
       const session = live.session
-      // Claude's own turns are already in its transcript; their step streams them. Without the process that ran one (a
-      // restart), its notice is sent as a prompt instead.
+      // Claude's own turns are already in its transcript; their step streams them. One evicted unread was answered too,
+      // with nothing left to stream, in the Claude session that evicted it. Without the process that ran one (a
+      // restart), or once the chat moved to another Claude session, its notice is sent as a prompt instead.
       const asked = request.claudeTurns ?? []
       const claudeTurns = asked.filter((uuid) => session.hasTurn(uuid))
+      const evicted = asked.filter(
+        (uuid) => !session.hasTurn(uuid) && entry.evictedTexts.get(uuid)?.claudeSessionID === session.id,
+      )
       for (const uuid of asked) if (!session.hasTurn(uuid)) entry.noticeTexts.delete(uuid)
-      // Input steered in with them goes to Claude without the notices of the turns streamed here, which Claude wrote.
-      const streamed = claudeTurns.flatMap((uuid) => {
-        const text = entry.noticeTexts.get(uuid)
-        return text === undefined ? [] : [text]
-      })
+      // Input steered in with them goes to Claude without the notices of the turns streamed or evicted, which Claude
+      // wrote.
+      const streamed = [
+        ...claudeTurns.flatMap((uuid) => {
+          const text = entry.noticeTexts.get(uuid)
+          return text === undefined ? [] : [text]
+        }),
+        ...evicted.map((uuid) => entry.evictedTexts.get(uuid)!.text),
+      ]
       const from = continuation?.end ?? start
       if (streamed.length > 0) content = yield* attemptSync(() => build(withoutNotices(prompt, from, streamed)))
       // Input from before the notices that Claude has not received: a step stopped before it sent what was steered in
@@ -778,8 +804,8 @@ export function registry() {
       // Every new message is the notice of a turn streamed here, so Claude is sent nothing. Input that leaves nothing
       // to send once those notices are out (only system messages, which Claude Code is never sent) counts as none.
       const noticesOnly =
-        claudeTurns.length > 0 &&
-        claudeTurns.length === asked.length &&
+        asked.length > 0 &&
+        claudeTurns.length + evicted.length === asked.length &&
         !earlier &&
         (!request.claudeTurnInput || (streamed.length > 0 && content.length === 0))
 
@@ -851,19 +877,26 @@ export function registry() {
       // the step ends, and only this one is the step's to interrupt.
       const owned: { turn: ClaudeSession.TurnRef | undefined } = { turn: undefined }
       const step = Effect.gen(function* () {
+        // Whether the last turn's result ended the step
+        let ended = false
         for (const [index, uuid] of claudeTurns.entries()) {
-          started = true
           owned.turn = session.turnOf(uuid)
           // A step has one finish: only the last thing it streams ends it.
           const last = noticesOnly && index === claudeTurns.length - 1
-          yield* attempt(() =>
+          const outcome = yield* attempt(() =>
             session.readTurn(uuid, (message) => {
+              started = true
               if (last || message.type !== "result") emit(message)
               else request.turnEnded?.()
             }),
           )
+          // Evicted while an earlier turn streamed: nothing of it to stream, so it ends as a withheld result does.
+          if (outcome === undefined && !last) request.turnEnded?.()
+          if (outcome !== undefined && last) ended = true
         }
         if (noticesOnly) {
+          // Nothing streamed ends the step, so it ends here; a step that streamed nothing saves no record.
+          if (!ended) request.finish?.(started)
           completed = true
           live.waiting = undefined
           return
@@ -1081,6 +1114,7 @@ export function registry() {
       notices: [],
       shells: new Map(),
       noticeTexts: new Map(),
+      evictedTexts: new Map(),
       subagents: new Set(),
     })
 

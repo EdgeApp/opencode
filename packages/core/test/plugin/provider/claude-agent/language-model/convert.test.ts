@@ -4,6 +4,7 @@ import { ConvertToClaudeMessage } from "@opencode/core/plugin/provider/claude-ag
 import { ClaudeSystemPrompt } from "@opencode/core/plugin/provider/claude-agent/language-model/system-prompt"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk"
+import { NativeQuestion } from "@opencode/core/plugin/provider/claude-agent/tools/native-question"
 import { Recorder } from "../lib/recorder"
 import { TestTools } from "../lib/tools"
 
@@ -168,6 +169,42 @@ describe("Claude conversions", () => {
     expect(offered.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
     const unknown = firstToolReply(TestTools.tools.filter((tool) => tool.name !== "lookup"))
     expect(unknown.some((part) => part.type === "tool-call" || part.type === "finish")).toBe(false)
+  })
+
+  test("a step that streamed nothing ending it finishes with its settled calls and the step's plan usage", () => {
+    const rateLimit = { status: "allowed", rateLimitType: "five_hour", resetsAt: 1 }
+    const step = (id: string) => {
+      const convert = ConvertClaudeStream.make([], true)
+      convert({ type: "rate_limit_event", uuid: "r1", session_id: "native", rate_limit_info: rateLimit } as unknown as SDKMessage)
+      convert({
+        type: "assistant",
+        parent_tool_use_id: null,
+        session_id: "native",
+        uuid: "a1",
+        message: {
+          id: "msg_1",
+          usage: { input_tokens: 1, output_tokens: 1 },
+          content: [{ type: "tool_use", id, name: NativeQuestion.TOOL, input: { questions: [] } }],
+        },
+      } as unknown as SDKMessage)
+      NativeQuestion.dismiss(id)
+      return convert
+    }
+    const streamed = step("toolu_finish_streamed").finish(true)
+    expect(streamed).toMatchObject([
+      { type: "tool-result", toolCallId: "toolu_finish_streamed", isError: true },
+      {
+        type: "finish",
+        finishReason: { unified: "stop", raw: undefined },
+        providerMetadata: { "claude-agent": { rateLimit } },
+      },
+    ])
+    expect(streamed).toHaveLength(2)
+    expect(step("toolu_finish_evicted").finish(false).at(-1)).toMatchObject({
+      type: "finish",
+      finishReason: { unified: "tool-calls", raw: "claude_turns_evicted" },
+    })
+    expect(ConvertClaudeStream.make([], true).finish(false)).toMatchObject([{ type: "finish", providerMetadata: undefined }])
   })
 
   test("a step's finish carries the plan usage Claude Code reported during it", () => {
