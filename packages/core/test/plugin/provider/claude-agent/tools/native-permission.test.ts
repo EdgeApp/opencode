@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test"
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { PermissionResult, PermissionUpdate, SDKMessage } from "@anthropic-ai/claude-agent-sdk"
 import type { Form } from "@opencode/core/form"
 import { ConvertClaudeStream } from "@opencode/core/plugin/provider/claude-agent/language-model/convert-claude-stream"
 import { NativePermission } from "@opencode/core/plugin/provider/claude-agent/tools/native-permission"
 import { NativeQuestion } from "@opencode/core/plugin/provider/claude-agent/tools/native-question"
+import { AIError } from "@opencode/ai/effect"
 import { Tool } from "@opencode/schema/tool"
 import { Effect } from "effect"
 
@@ -389,6 +391,29 @@ describe("turns the user stopped", () => {
     expect(convert.endTurn()).toMatchObject([{ type: "tool-result", toolCallId: "toolu_question", isError: true }])
   })
 
+  test("a dismissed question keeps its result when Claude's turn fails for another reason", () => {
+    const parts = dismissedThenFailed("toolu_dismissed_failed", {
+      subtype: "error_max_turns",
+      is_error: true,
+      errors: [],
+      stop_reason: "tool_use",
+    })
+    expect(parts).toEqual([dismissal("toolu_dismissed_failed"), { type: "error", error: expect.any(Error) }])
+  })
+
+  test("a dismissed question keeps its result when Claude's plan is spent", () => {
+    const parts = dismissedThenFailed(
+      "toolu_dismissed_quota",
+      { subtype: "success", is_error: true, result: "", api_error_status: 429, stop_reason: "end_turn" },
+      true,
+    )
+    expect(parts).toHaveLength(2)
+    expect(parts[0]).toEqual(dismissal("toolu_dismissed_quota"))
+    const error = parts[1]?.type === "error" ? parts[1].error : undefined
+    if (!(error instanceof AIError)) throw new Error("Expected a typed limit error")
+    expect(error.reason._tag).toBe("QuotaExceeded")
+  })
+
   test("a failed turn nobody stopped stays an error, and a subagent's rejection is not remembered", async () => {
     const parts = stoppedTurn("toolu_other")
     expect(parts.at(-1)).toMatchObject({ type: "error" })
@@ -397,3 +422,48 @@ describe("turns the user stopped", () => {
     expect(NativePermission.wasRejected("toolu_sub")).toBe(false)
   })
 })
+
+function dismissal(id: string): LanguageModelV3StreamPart {
+  return {
+    type: "tool-result",
+    toolCallId: id,
+    toolName: "question",
+    isError: true,
+    result: { type: "error", value: NativeQuestion.DISMISSED },
+  }
+}
+
+// A turn whose question the user dismissed, ended by a failure the dismissal did not cause.
+function dismissedThenFailed(id: string, result: Record<string, unknown>, spent = false) {
+  const convert = ConvertClaudeStream.make([], true)
+  if (spent)
+    convert({
+      type: "rate_limit_event",
+      uuid: crypto.randomUUID(),
+      session_id: "native",
+      rate_limit_info: {
+        status: "rejected",
+        rateLimitType: "five_hour",
+        resetsAt: Math.floor(Date.now() / 1000) + 3_600,
+      },
+    } as unknown as SDKMessage)
+  convert({
+    type: "assistant",
+    parent_tool_use_id: null,
+    session_id: "native",
+    uuid: "a1",
+    message: {
+      id: "msg_1",
+      usage: { input_tokens: 1, output_tokens: 1 },
+      content: [{ type: "tool_use", id, name: NativeQuestion.TOOL, input: { questions: [] } }],
+    },
+  } as unknown as SDKMessage)
+  NativeQuestion.dismiss(id)
+  return convert({
+    type: "result",
+    session_id: "native",
+    num_turns: 2,
+    usage: { input_tokens: 1, output_tokens: 1 },
+    ...result,
+  } as unknown as SDKMessage)
+}

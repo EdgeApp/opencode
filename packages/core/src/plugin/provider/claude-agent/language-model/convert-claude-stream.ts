@@ -58,8 +58,10 @@ export function make(tools: readonly LanguageModelV3FunctionTool[], native = fal
         : failure(message)
     // A spent plan is typed, so clients read the failure's kind and its reset from the error instead of its text.
     // Quota failures are never retried, which matters because the wait can be days.
+    // A dismissed question this turn keeps its settled result ahead of the failure.
     if (error?.limited)
       return [
+        ...parts,
         {
           type: "error",
           error: new AIError({
@@ -71,7 +73,7 @@ export function make(tools: readonly LanguageModelV3FunctionTool[], native = fal
           }),
         },
       ]
-    if (error) return [{ type: "error", error }]
+    if (error) return [...parts, { type: "error", error }]
     if (message.type === "rate_limit_event") rateLimit = message.rate_limit_info
     if (message.type === "stream_event" && message.parent_tool_use_id === null) {
       const event = message.event
