@@ -168,6 +168,33 @@ describe("native permission prompts", () => {
   })
 })
 
+describe("remembered answers", () => {
+  test("rejections keep only the newest 256 calls, and a subagent's is still never kept", async () => {
+    const rejecting = fake({ outcome: declined })
+    // Claude stopped waiting before the ask could be served.
+    const gone = NativePermission.canUseTool({ ...rejecting.bridge, run: () => Promise.reject(new Error("gone")) })
+    const ids = Array.from({ length: 257 }, (_, index) => `toolu_bounded_rejection_${index}`)
+    for (const [index, id] of ids.entries())
+      await (index % 2 === 0 ? rejecting.canUseTool : gone)("Write", { file_path: "/tmp/project/a.txt" }, options(id))
+    await gone("Bash", { command: "ls" }, { ...options("toolu_bounded_sub"), agentID: "a1" })
+    expect(NativePermission.wasRejected(ids[0]!)).toBe(false)
+    expect(NativePermission.wasRejected(ids[1]!)).toBe(true)
+    expect(NativePermission.wasRejected(ids[256]!)).toBe(true)
+    expect(NativePermission.wasRejected("toolu_bounded_sub")).toBe(false)
+  })
+
+  test("dismissals keep only the newest 256 calls", async () => {
+    const plain = fake({ form: { status: "cancelled" } })
+    const ids = Array.from({ length: 257 }, (_, index) => `toolu_bounded_dismissal_${index}`)
+    for (const [index, id] of ids.entries())
+      if (index % 2 === 0) NativeQuestion.dismiss(id)
+      else await plain.canUseTool("AskUserQuestion", { questions: QUESTIONS }, options(id))
+    expect(NativeQuestion.wasDismissed(ids[0]!)).toBe(false)
+    expect(NativeQuestion.wasDismissed(ids[1]!)).toBe(true)
+    expect(NativeQuestion.wasDismissed(ids[256]!)).toBe(true)
+  })
+})
+
 const QUESTIONS = [
   {
     question: "Which language?",

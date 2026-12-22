@@ -21,10 +21,18 @@ interface Question {
 
 // Plainly dismissed calls, until the stream settles their part. Claude's tool use IDs are unique across sessions.
 const dismissed = new Set<string>()
+// Answers are read back within their own turn's stream, so this many is far past any real backlog.
+const MAX_REMEMBERED = 256
+
+// Keeps the call, dropping the oldest past the bound so a server's long run cannot grow the set.
+function remember(set: Set<string>, toolUseID: string) {
+  set.add(toolUseID)
+  if (set.size > MAX_REMEMBERED) set.delete(set.values().next().value!)
+}
 
 // Marks a call whose question went unanswered and stopped Claude's turn, so its part settles as dismissed.
 export function dismiss(toolUseID: string) {
-  dismissed.add(toolUseID)
+  remember(dismissed, toolUseID)
 }
 
 // Whether the call was plainly dismissed. The first check forgets it, since each part settles once.
@@ -87,6 +95,6 @@ export const ask = (
         updatedInput: { ...input, questions, answers: answers(questions, state.answer) },
       } satisfies PermissionResult
     if (state.message !== undefined) return { behavior: "deny", message: state.message } satisfies PermissionResult
-    if (options.agentID === undefined) dismissed.add(options.toolUseID)
+    if (options.agentID === undefined) remember(dismissed, options.toolUseID)
     return { behavior: "deny", message: DISMISSED, interrupt: true } satisfies PermissionResult
   }).pipe(Effect.catch((error) => Effect.succeed({ behavior: "deny", message: error.message } as PermissionResult)))

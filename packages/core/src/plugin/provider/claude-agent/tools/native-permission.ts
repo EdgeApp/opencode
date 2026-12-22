@@ -16,6 +16,14 @@ export const REJECTED = "The user rejected this tool call"
 
 // Top-level calls the user plainly rejected, until the stream settles them. Claude's tool use IDs are unique.
 const rejected = new Set<string>()
+// Answers are read back within their own turn's stream, so this many is far past any real backlog.
+const MAX_REMEMBERED = 256
+
+// Keeps the call, dropping the oldest past the bound so a server's long run cannot grow the set.
+function remember(set: Set<string>, toolUseID: string) {
+  set.add(toolUseID)
+  if (set.size > MAX_REMEMBERED) set.delete(set.values().next().value!)
+}
 
 // Whether the user plainly rejected the call, which stopped Claude's turn. The first check forgets it.
 export function wasRejected(toolUseID: string) {
@@ -118,7 +126,7 @@ const answer = (
       const failure = Cause.findErrorOption(exit.cause)
       if (Option.isSome(failure)) return { behavior: "deny", message: failure.value.message }
       // A subagent's calls never reach OpenCode's stream, so only the chat's own are remembered.
-      if (options.agentID === undefined) rejected.add(options.toolUseID)
+      if (options.agentID === undefined) remember(rejected, options.toolUseID)
       return { behavior: "deny", message: REJECTED, interrupt: true }
     }),
   )
@@ -154,7 +162,7 @@ export function canUseTool(bridge: Bridge): (...args: Parameters<CanUseTool>) =>
       const question = toolName === NativeQuestion.TOOL
       if (options.agentID === undefined) {
         if (question) NativeQuestion.dismiss(options.toolUseID)
-        else rejected.add(options.toolUseID)
+        else remember(rejected, options.toolUseID)
       }
       return { behavior: "deny", message: question ? NativeQuestion.DISMISSED : REJECTED, interrupt: true }
     })
