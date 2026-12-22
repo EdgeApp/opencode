@@ -78,6 +78,12 @@ function visible(message: Exclude<LanguageModelV3Message, { role: "system" }>) {
   return parts
 }
 
+// The hash of one message's role and visible parts. The role keeps a reply of Claude's from matching input with the
+// same text.
+export function message(message: Exclude<LanguageModelV3Message, { role: "system" }>) {
+  return hash({ role: message.role, parts: visible(message) })
+}
+
 // OpenCode lowers tool attachments into this separate user message.
 export function isToolMedia(message: LanguageModelV3Message) {
   return (

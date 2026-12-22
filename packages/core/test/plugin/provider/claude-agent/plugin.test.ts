@@ -4,6 +4,7 @@ import type { AccountInfo } from "@anthropic-ai/claude-agent-sdk"
 import { AISDK } from "@opencode/core/aisdk"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import type { Context as PluginContext } from "@opencode/plugin/effect/plugin"
 import type { ClaudeIO } from "@opencode/core/plugin/provider/claude-agent/claude/io"
 import { ClaudeAccounts } from "@opencode/core/plugin/provider/claude-agent/claude/accounts"
 import { ClaudeSessions } from "@opencode/core/plugin/provider/claude-agent/claude/sessions"
@@ -33,7 +34,7 @@ import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { describe, expect } from "bun:test"
-import { Effect, Option } from "effect"
+import { Effect, Fiber, Option } from "effect"
 import os from "node:os"
 import path from "node:path"
 import { FakeClaude } from "./lib/fake-claude"
@@ -48,11 +49,14 @@ const integrationID = Integration.ID.make(ClaudeProvider.ID)
 const haiku = Model.Ref.make({ providerID: ClaudeProvider.ID, id: Model.ID.make("haiku") })
 
 // The registry outlives the plugin's scope in opencode, so each test closes its own, as an exiting opencode would.
-const addPlugin = Effect.fn(function* (io: ClaudeIO.Interface) {
+const addPlugin = Effect.fn(function* (
+  io: ClaudeIO.Interface,
+  wrap: (host: PluginContext) => PluginContext = (host) => host,
+) {
   const registry = ClaudeSessions.registry()
   yield* Effect.addFinalizer(() => registry.close())
   const host = yield* PluginHost.make(yield* Plugin.Service, ID)
-  yield* make(io, registry).effect(host)
+  yield* make(io, registry).effect(wrap(host))
   return registry
 })
 
@@ -84,6 +88,21 @@ const connectionStatus = Effect.gen(function* () {
   const integrations = yield* Integration.Service
   const integration = yield* integrations.get(integrationID)
   return integration?.connections[0]?.status
+})
+
+const claudeConnections = Effect.gen(function* () {
+  const integrations = yield* Integration.Service
+  return (yield* integrations.get(integrationID))?.connections ?? []
+})
+
+// The settings `claude accounts install` writes into the service's config.
+const native = Effect.gen(function* () {
+  const providers = yield* Provider.Service
+  yield* providers.transform((editor) => {
+    editor.update(ClaudeProvider.ID, (provider) => {
+      provider.settings = { harness: "native" }
+    })
+  })
 })
 
 function find(models: readonly Model.Info[], id: string) {
@@ -586,6 +605,210 @@ describe("ClaudeAgentPlugin connection", () => {
     }),
   )
 
+  it.live("a server configured for the native harness connects on start when Claude Code is logged in", () =>
+    Effect.gen(function* () {
+      const onStart = FakeClaude.expectStartup()
+      const onConnect = FakeClaude.expectStartup()
+      const claude = FakeClaude.make([onStart, onConnect])
+      yield* addPlugin(FakeIO.make({ claude }))
+      yield* native
+      yield* Effect.promise(() => claude.reached(onStart))
+      const connections = yield* eventually(claudeConnections, (connections) => connections.length > 0)
+      expect(connections).toHaveLength(1)
+      const connection = connections[0]!
+      if (connection.type !== "credential") throw new Error("Expected a stored credential")
+      const credentials = yield* Credential.Service
+      const stored = yield* credentials.get(connection.id)
+      expect(stored?.value).toEqual(
+        Credential.External.make({
+          type: "external",
+          methodID: Integration.MethodID.make(ClaudeIntegration.METHOD_ID),
+        }),
+      )
+      yield* eventually(claudeModels, (models) => models.length > 0)
+      yield* Effect.promise(() => claude.reached(onConnect))
+      expect(yield* connectionStatus).toBeUndefined()
+      claude.check()
+    }),
+  )
+
+  it.live(
+    "a first step on a Claude model waits for the check on start, so the lookup that follows finds the model",
+    () =>
+      Effect.gen(function* () {
+        const release = Promise.withResolvers<void>()
+        const onStart = FakeClaude.expectStartup({ hold: release.promise })
+        const onConnect = FakeClaude.expectStartup()
+        const claude = FakeClaude.make([onStart, onConnect])
+        yield* addPlugin(FakeIO.make({ claude }))
+        const location = yield* Location.Service
+        const sessions = yield* Session.Service
+        const session = yield* sessions.create({ location: { directory: location.directory }, model: haiku })
+        const hooks = yield* PluginHooks.Service
+        // The step comes with the settings, before the check they start has connected, as a prompt that loads the
+        // location does.
+        yield* native
+        const step = yield* hooks
+          .trigger("session", "experimental.step", { sessionID: session.id, first: true, messages: [] })
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.promise(() => claude.started(onStart))
+        yield* Effect.sleep("50 millis")
+        expect(step.pollUnsafe()).toBeUndefined()
+        release.resolve()
+        yield* Fiber.join(step)
+        const models = yield* Model.Service
+        const available = yield* models.available()
+        expect(available.some((model) => model.providerID === haiku.providerID && model.id === haiku.id)).toBe(true)
+        yield* Effect.promise(() => claude.reached(onConnect))
+        // Settled, a later step does not wait or check again.
+        yield* hooks.trigger("session", "experimental.step", { sessionID: session.id, first: false, messages: [] })
+        claude.check()
+      }),
+  )
+
+  it.live("a first step on a session with no model yet waits for the check on start", () =>
+    Effect.gen(function* () {
+      const release = Promise.withResolvers<void>()
+      const onStart = FakeClaude.expectStartup({ hold: release.promise })
+      const onConnect = FakeClaude.expectStartup()
+      const claude = FakeClaude.make([onStart, onConnect])
+      yield* addPlugin(FakeIO.make({ claude }))
+      const location = yield* Location.Service
+      const sessions = yield* Session.Service
+      // A fresh service's first session names no model: Claude has none to pick until the check connects.
+      const session = yield* sessions.create({ location: { directory: location.directory } })
+      expect(session.model).toBeUndefined()
+      const hooks = yield* PluginHooks.Service
+      yield* native
+      const step = yield* hooks
+        .trigger("session", "experimental.step", { sessionID: session.id, first: true, messages: [] })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Effect.promise(() => claude.started(onStart))
+      yield* Effect.sleep("50 millis")
+      expect(step.pollUnsafe()).toBeUndefined()
+      release.resolve()
+      yield* Fiber.join(step)
+      expect(yield* claudeConnections).toHaveLength(1)
+      yield* Effect.promise(() => claude.reached(onConnect))
+      claude.check()
+    }),
+  )
+
+  it.live("a check on start whose connection fails connects on the next config or provider update", () =>
+    Effect.gen(function* () {
+      const onStart = FakeClaude.expectStartup()
+      const onRetry = FakeClaude.expectStartup()
+      const onConnect = FakeClaude.expectStartup()
+      const claude = FakeClaude.make([onStart, onRetry, onConnect])
+      let attempts = 0
+      yield* addPlugin(FakeIO.make({ claude }), (host) => ({
+        ...host,
+        integration: {
+          ...host.integration,
+          connect: {
+            ...host.integration.connect,
+            external: (input) =>
+              ++attempts === 1 ? Effect.fail(new Error("store unavailable")) : host.integration.connect.external(input),
+          },
+        },
+      }))
+      yield* native
+      yield* eventually(
+        Effect.sync(() => attempts),
+        (count) => count > 0,
+      )
+      // The failure neither ended the subscription nor settled the check: the next update checks again and connects.
+      const providers = yield* Provider.Service
+      yield* providers.transform((editor) => {
+        editor.update(ClaudeProvider.ID, (provider) => {
+          provider.settings = { harness: "native", retry: true }
+        })
+      })
+      const connections = yield* eventually(claudeConnections, (connections) => connections.length > 0)
+      expect(connections).toHaveLength(1)
+      expect(attempts).toBe(2)
+      yield* Effect.promise(() => claude.reached(onConnect))
+      claude.check()
+    }),
+  )
+
+  it.live("a server configured for the native harness stays unconnected while Claude Code is logged out", () =>
+    Effect.gen(function* () {
+      const onStart = FakeClaude.expectStartup({ recording: "startup-logged-out" })
+      const claude = FakeClaude.make([onStart])
+      yield* addPlugin(FakeIO.make({ claude }))
+      yield* native
+      yield* Effect.promise(() => claude.reached(onStart))
+      // A step on a Claude model waits for the check and finds no connection, as before.
+      const location = yield* Location.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({ location: { directory: location.directory }, model: haiku })
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.trigger("session", "experimental.step", { sessionID: session.id, first: true, messages: [] })
+      expect(yield* claudeConnections).toEqual([])
+      expect(claude.runs).toHaveLength(1)
+      claude.check()
+    }),
+  )
+
+  it.live("a check on start that cannot run Claude Code checks again on the next step on a Claude model", () =>
+    Effect.gen(function* () {
+      const onStart = FakeClaude.expectStartup()
+      const onConnect = FakeClaude.expectStartup()
+      const claude = FakeClaude.make([onStart, onConnect])
+      // `claude` is missing at start, as it is while it updates itself.
+      let missing = true
+      let looked = 0
+      const io = {
+        ...FakeIO.make({ claude }),
+        which: () => {
+          looked++
+          return missing ? undefined : FakeIO.EXECUTABLE
+        },
+      }
+      yield* addPlugin(io)
+      yield* native
+      yield* eventually(
+        Effect.sync(() => looked),
+        (count) => count > 0,
+      )
+      expect(yield* claudeConnections).toEqual([])
+      missing = false
+      const location = yield* Location.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({ location: { directory: location.directory }, model: haiku })
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.trigger("session", "experimental.step", { sessionID: session.id, first: true, messages: [] })
+      expect(yield* claudeConnections).toHaveLength(1)
+      yield* Effect.promise(() => claude.reached(onConnect))
+      claude.check()
+    }),
+  )
+
+  it.live("two locations loading together on a fresh server connect Claude once", () =>
+    Effect.gen(function* () {
+      // Every check is held until both locations have had the chance to start theirs.
+      const release = Promise.withResolvers<void>()
+      const checks = Array.from({ length: 6 }, () => FakeClaude.expectStartup({ hold: release.promise }))
+      const claude = FakeClaude.make(checks)
+      const io = FakeIO.make({ claude })
+      // Each location loads the plugin against the server's one connection store.
+      yield* addPlugin(io)
+      yield* addPlugin(io)
+      yield* native
+      yield* Effect.promise(() => claude.started(checks[0]!))
+      // The other location waits for the first one's check rather than probe beside it and connect a second time.
+      const second = yield* Effect.promise(() =>
+        Promise.race([claude.started(checks[1]!).then(() => true), Bun.sleep(200).then(() => false)]),
+      )
+      expect(second).toBe(false)
+      release.resolve()
+      yield* eventually(claudeConnections, (connections) => connections.length > 0)
+      yield* Effect.sleep("200 millis")
+      expect(yield* claudeConnections).toHaveLength(1)
+    }),
+  )
+
   it.live("connecting with an old claude still lists its models", () =>
     Effect.gen(function* () {
       const onConnect = FakeClaude.expectStartup()
@@ -743,7 +966,9 @@ describe("ClaudeAgentPlugin session hooks", () => {
         SystemPart.make("PLUGIN-PART"),
       ]
       const context = yield* hooks.trigger("session", "context", event)
-      expect(context.options[ClaudeSystemPrompt.INSTRUCTIONS_OPTION]).toBe("SKILLS\n\nTEMPORARY\n\nENTRY\n\nPLUGIN-PART")
+      expect(context.options[ClaudeSystemPrompt.INSTRUCTIONS_OPTION]).toBe(
+        "SKILLS\n\nTEMPORARY\n\nENTRY\n\nPLUGIN-PART",
+      )
     }),
   )
 
@@ -852,7 +1077,9 @@ describe("ClaudeAgentPlugin session hooks", () => {
       )
       // Another provider's session is not the plugin's to refuse.
       const other = Model.Ref.make({ providerID: Provider.ID.anthropic, id: Model.ID.make("claude-sonnet-5-5") })
-      expect((yield* hooks.trigger("session", "experimental.revert", { ...event, model: other })).refuse).toBeUndefined()
+      expect(
+        (yield* hooks.trigger("session", "experimental.revert", { ...event, model: other })).refuse,
+      ).toBeUndefined()
     }),
   )
 
@@ -903,9 +1130,9 @@ describe("ClaudeAgentPlugin session hooks", () => {
       expect(native.result).toEqual({ summary: ClaudeSessions.summaryText(summary) })
       expect(native.result?.summary).not.toContain("<summary>")
       const chat = claude.runs.find((run) => run.args.includes("--include-partial-messages"))!
-      expect(chat.received.filter((message) => message.type === "user").map((message) => message.message.content)).toEqual([
-        "/compact",
-      ])
+      expect(
+        chat.received.filter((message) => message.type === "user").map((message) => message.message.content),
+      ).toEqual(["/compact"])
       expect(chat.env.CLAUDE_CONFIG_DIR).toBe(folders[1])
       expect(chat.args).toContain(`--resume=${claudeSessionID}`)
       // Another provider's chat is OpenCode's to compact, whatever model the compaction agent names.

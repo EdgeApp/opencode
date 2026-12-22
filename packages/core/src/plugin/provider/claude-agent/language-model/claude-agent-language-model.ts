@@ -101,6 +101,10 @@ export class Model implements LanguageModelV3 {
                 if (cancelled) return
                 for (const part of convert.endTurn()) controller.enqueue(part)
               },
+              finish: (streamed) => {
+                if (cancelled) return
+                for (const part of convert.finish(streamed)) controller.enqueue(part)
+              },
             },
             signal,
           )

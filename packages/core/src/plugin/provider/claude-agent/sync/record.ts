@@ -10,8 +10,12 @@ const Record = Schema.Struct({
   // After cancellation, Claude owns the partial reply; history ends at the input it received.
   interrupted: Schema.optional(Schema.Boolean),
   // The interrupted step streamed turns of Claude's own and was stopped before it sent the input steered in with them.
-  // The history ends at those turns' notices: the input after them is still Claude's to receive, and the reply OpenCode
-  // kept after that input is the turns Claude wrote, already in its transcript.
+  // The history holds the whole prompt the step was given, and these are the `Fingerprint.message` hashes of the
+  // messages of it Claude never received, in prompt order: they are still Claude's to receive, and the reply OpenCode
+  // kept after them is the turns Claude wrote, already in its transcript.
+  unsentMessages: Schema.optional(Schema.Array(Schema.String)),
+  // The former mark of such a step, saved before `unsentMessages`. Its history ends at the notices and says nothing of
+  // where the unsent input was, so a prompt after it is a changed history.
   unsent: Schema.optional(Schema.Boolean),
   // Index in `history` of the checkpoint group each Claude compaction starts. A prompt OpenCode builds after a
   // compaction starts there, so it lines up with that segment of the history, not with the history from index 0.
