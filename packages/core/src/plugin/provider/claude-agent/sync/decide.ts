@@ -22,28 +22,67 @@ export function decide(prompt: LanguageModelV3Prompt, record?: SessionRecord.Rec
   // Changed histories need an isolated branch, or a rebuild when no safe checkpoint survives.
   if (matched < saved.length) return { kind: "changed", start: 0 } as const
 
+  // A step stopped before it sent its input, recorded in the former way: what Claude received cannot be told apart from
+  // Claude's own turns, so none of it is sent back to Claude as history.
+  if (record?.unsent && !record.unsentMessages) return { kind: "changed", start: 0 } as const
+  if (record?.unsentMessages?.length) return unsent(prompt, groups, matched, record.unsentMessages)
   // Claude's drained transcript owns the interrupted reply, not OpenCode's partial copy. Claude Code's own calls are
   // part of that reply; a call to an OpenCode tool still needs its result sent.
   while (record?.interrupted && ownReply(prompt, groups[matched])) matched++
   const start = groups[matched]?.start ?? prompt.length
   if (record?.interrupted && start === prompt.length) return { kind: "changed", start: 0 } as const
-  // Input a stopped step never sent is still Claude's to receive, but the reply after it is the turns that step
-  // streamed, which Claude wrote: the input is sent and that reply is skipped.
-  let skip: { start: number; end: number } | undefined
-  if (record?.unsent && groups[matched]?.role === "user") {
-    let next = matched + 1
-    while (ownReply(prompt, groups[next])) next++
-    if (next > matched + 1) skip = { start: groups[matched + 1]!.start, end: groups[next - 1]!.end }
-  }
-  const missed = groups.slice(matched).filter((group) => !skip || group.end <= skip.start || group.start >= skip.end)
-  const kind = missed.some((group) => group.role !== "user") ? "catch-up" : "continue"
-  return { kind, start, ...(skip ? { skip } : {}) } as const
+  const kind = groups.slice(matched).some((group) => group.role !== "user") ? "catch-up" : "continue"
+  return { kind, start } as const
 }
 
-// The prompt without the reply a decision skips, so the indexes before it keep their place.
-export function withoutSkipped(prompt: LanguageModelV3Prompt, skip?: { start: number; end: number }) {
-  if (!skip) return prompt
-  return prompt.filter((_, index) => index < skip.start || index >= skip.end)
+// Input a stopped step never sent is still Claude's to receive, wherever OpenCode put it among the notices of the turns
+// that step streamed. Everything else from it to the end of the matched history is those notices and Claude's replies
+// to them, and the reply OpenCode kept after the history is the turns the step streamed: Claude wrote all of it.
+function unsent(
+  prompt: LanguageModelV3Prompt,
+  groups: Fingerprint.Group[],
+  matched: number,
+  hashes: readonly string[],
+) {
+  const first = groups[0]!.start
+  const found: number[] = []
+  let limit = groups[matched - 1]!.end
+  for (const hash of hashes.toReversed()) {
+    let index = limit - 1
+    while (index >= first) {
+      const message = prompt[index]!
+      if (message.role !== "system" && Fingerprint.message(message) === hash) break
+      index--
+    }
+    if (index < first) return { kind: "changed", start: 0 } as const
+    found.push(index)
+    limit = index
+  }
+  const start = limit
+  const kept = new Set(found)
+  const skip: number[] = []
+  for (let index = start; index < groups[matched - 1]!.end; index++) if (!kept.has(index)) skip.push(index)
+  let next = matched
+  while (ownReply(prompt, groups[next])) {
+    for (let index = groups[next]!.start; index < groups[next]!.end; index++) skip.push(index)
+    next++
+  }
+  // The unsent input can hold another model's replies and tool results, steered in after a model switch, so the kind
+  // comes from everything Claude is sent: the prompt from the start, without what it skips.
+  const skipped = new Set(skip)
+  const catchUp = prompt.some(
+    (message, index) => index >= start && !skipped.has(index) && message.role !== "user" && message.role !== "system",
+  )
+  const kind = catchUp ? "catch-up" : "continue"
+  return { kind, start, ...(skip.length > 0 ? { skip } : {}) } as const
+}
+
+// The prompt without the messages a decision skips. Every skipped index is after the decision's start, so the start
+// keeps its place.
+export function withoutSkipped(prompt: LanguageModelV3Prompt, skip?: readonly number[]) {
+  if (!skip?.length) return prompt
+  const skipped = new Set(skip)
+  return prompt.filter((_, index) => !skipped.has(index))
 }
 
 function ownReply(prompt: LanguageModelV3Prompt, group?: Fingerprint.Group) {

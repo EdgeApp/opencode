@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { Fingerprint } from "@opencode/core/plugin/provider/claude-agent/sync/fingerprint"
 import { SyncDecision } from "@opencode/core/plugin/provider/claude-agent/sync/decide"
@@ -6,6 +7,7 @@ import { CatchUp } from "@opencode/core/plugin/provider/claude-agent/sync/catch-
 import { Checkpoints } from "@opencode/core/plugin/provider/claude-agent/sync/checkpoints"
 import { SessionRecord } from "@opencode/core/plugin/provider/claude-agent/sync/record"
 
+type UserMessage = Extract<LanguageModelV3Prompt[number], { role: "user" }>
 const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string): LanguageModelV3Prompt[number] => ({
   role: "assistant",
@@ -138,16 +140,17 @@ describe("history reconciliation", () => {
 
   test("input a stopped step never sent goes to Claude without the reply it streamed from Claude's own turn", () => {
     // The step streamed Claude's own turn for a notice and was stopped before it sent the prompt steered in with it.
+    // Its record holds the whole prompt it was given and marks the prompt as never sent.
     const notice = user("Background task done")
     const saved = {
       claudeSessionID: "claude-a",
-      history: Fingerprint.groups([...past, notice]),
+      history: Fingerprint.groups([...past, notice, user("Recall")]),
       interrupted: true,
-      unsent: true,
+      unsentMessages: [Fingerprint.message(user("Recall") as UserMessage)],
     }
     const kept = [...past, notice, user("Recall"), assistant("Claude's own turn")]
     const decision = SyncDecision.decide([...kept, user("Next")], saved)
-    expect(decision).toEqual({ kind: "continue", start: 3, skip: { start: 4, end: 5 } })
+    expect(decision).toEqual({ kind: "continue", start: 3, skip: [4] })
     // Claude gets the unsent prompt and the new one as prompts, not its own turn as unseen history.
     const skip = "skip" in decision ? decision.skip : undefined
     const sent = CatchUp.content(SyncDecision.withoutSkipped([...kept, user("Next")], skip), decision.start)
@@ -164,11 +167,107 @@ describe("history reconciliation", () => {
       kind: "catch-up",
       start: 3,
     })
-    // Without the mark, the same reply is history Claude has not seen.
-    expect(SyncDecision.decide([...kept, user("Next")], { ...saved, unsent: undefined })).toEqual({
-      kind: "catch-up",
-      start: 3,
+    // Without the mark, a record ending at the notice leaves the reply after it as history Claude has not seen.
+    const old = { claudeSessionID: "claude-a", history: Fingerprint.groups([...past, notice]), interrupted: true }
+    expect(SyncDecision.decide([...kept, user("Next")], old)).toEqual({ kind: "catch-up", start: 3 })
+    // A record over the whole prompt without the mark is an ordinary stop: Claude received the prompt, so the reply
+    // after it is Claude's own.
+    expect(SyncDecision.decide([...kept, user("Next")], { ...saved, unsentMessages: undefined })).toEqual({
+      kind: "continue",
+      start: 5,
     })
+  })
+
+  test("input a stopped step never sent lines up with the prompt in either order and after a second stop", () => {
+    const recall = user("Recall")
+    const n1 = user("First task done")
+    const n2 = user("Second task done")
+    const t1 = assistant("Claude's first own turn")
+    const t2 = assistant("Claude's second own turn")
+    const unsentMessages = [Fingerprint.message(recall as UserMessage)]
+    // The prompt before the notice: [RECALL, n1] stopped.
+    const first = {
+      claudeSessionID: "claude-a",
+      history: Fingerprint.groups([...past, recall, n1]),
+      interrupted: true,
+      unsentMessages,
+    }
+    // The notice's next step and a new prompt each start at the unsent prompt and skip n1 and Claude's turn for it.
+    expect(SyncDecision.decide([...past, recall, n1, t1, n2], first)).toEqual({ kind: "continue", start: 2, skip: [3, 4] })
+    const next = [...past, recall, n1, t1, user("Next")]
+    const decision = SyncDecision.decide(next, first)
+    expect(decision).toEqual({ kind: "continue", start: 2, skip: [3, 4] })
+    const skip = "skip" in decision ? decision.skip : undefined
+    expect(CatchUp.content(SyncDecision.withoutSkipped(next, skip), decision.start)).toEqual([
+      { type: "text", text: "Recall" },
+      { type: "text", text: "Next" },
+    ])
+
+    // The prompt after the notice, [n1, RECALL] stopped, and then the step for n2 stopped too before it sent it.
+    const second = {
+      claudeSessionID: "claude-a",
+      history: Fingerprint.groups([...past, n1, recall, t1, n2]),
+      interrupted: true,
+      unsentMessages,
+    }
+    expect(SyncDecision.decide([...past, n1, recall, t1, n2, t2, user("Next")], second)).toEqual({
+      kind: "continue",
+      start: 3,
+      skip: [4, 5, 6],
+    })
+
+    // Claude's own turn with the same text as the unsent input is not that input: the search passes it.
+    const same = assistant("Recall")
+    const echoed = { ...second, history: Fingerprint.groups([...past, n1, recall, same, n2]) }
+    expect(SyncDecision.decide([...past, n1, recall, same, n2, t2, user("Next")], echoed)).toEqual({
+      kind: "continue",
+      start: 3,
+      skip: [4, 5, 6],
+    })
+
+    // An unsent message the prompt no longer holds is a changed history.
+    const missing = { ...first, unsentMessages: [Fingerprint.message(user("Other") as UserMessage)] }
+    expect(SyncDecision.decide(next, missing).kind).toBe("changed")
+  })
+
+  test("input a stopped step never sent that holds another model's reply goes to Claude as a catch-up", () => {
+    // Steered in after a model switch, the unsent input carries the other model's reply as well as the prompt.
+    const recall = user("Recall")
+    const other = assistant("Another model's reply")
+    const notice = user("Background task done")
+    const saved = {
+      claudeSessionID: "claude-a",
+      history: Fingerprint.groups([...past, recall, other, notice]),
+      interrupted: true,
+      unsentMessages: [recall, other].map((message) => Fingerprint.message(message as UserMessage)),
+    }
+    const prompt = [...past, recall, other, notice, assistant("Claude's own turn"), user("Next")]
+    expect(SyncDecision.decide(prompt, saved)).toEqual({ kind: "catch-up", start: 2, skip: [4, 5] })
+  })
+
+  test("a record saved with the old unsent mark is a changed history", async () => {
+    const data = new Map<string, unknown>()
+    const records = SessionRecord.make({
+      get: (key) => Effect.sync(() => data.get(key)),
+      set: (key, value) => Effect.sync(() => void data.set(key, value)),
+      remove: (key) => Effect.sync(() => void data.delete(key)),
+      scan: () => Effect.succeed({ entries: [] }),
+    })
+    const history = Fingerprint.groups(past).map((group) => ({ hash: group.hash }))
+    data.set("sessions/session-a", { claudeSessionID: "claude-a", history, interrupted: true, unsent: true })
+    expect(await Effect.runPromise(records.get("session-a"))).toEqual({
+      claudeSessionID: "claude-a",
+      history,
+      interrupted: true,
+      unsent: true,
+    })
+    // The former record of [n1, RECALL] stopped ends at the notice. Read as an ordinary stop, Claude's own turn after
+    // RECALL would go back to Claude as history in a catch-up.
+    const n1 = user("First task done")
+    const legacy = { claudeSessionID: "claude-a", history: Fingerprint.groups([...past, n1]), interrupted: true }
+    const prompt = [...past, n1, user("Recall"), assistant("Claude's own turn"), user("Next")]
+    expect(SyncDecision.decide(prompt, legacy).kind).toBe("catch-up")
+    expect(SyncDecision.decide(prompt, { ...legacy, unsent: true })).toEqual({ kind: "changed", start: 0 })
   })
 
   test("branches only at a matching checkpoint, never midway through a group of tool calls", () => {

@@ -165,10 +165,12 @@ export function beforeNotices(prompt: Request["prompt"], start: number, texts: r
   return prompt.slice(0, notices.size === 0 ? start : Math.min(...notices))
 }
 
-// The prompt up to `start` and the notices after it: what Claude has when the input steered in with them was not sent.
-export function onlyNotices(prompt: Request["prompt"], start: number, texts: readonly string[]): Request["prompt"] {
+// The hashes of the messages at or after `start` other than these notices: the input of a step that never sent it
+function unsentHashes(prompt: Request["prompt"], start: number, texts: readonly string[]) {
   const notices = noticeIndexes(prompt, start, texts)
-  return prompt.filter((_, index) => index < start || notices.has(index))
+  return prompt.flatMap((message, index) =>
+    index < start || notices.has(index) || message.role === "system" ? [] : [Fingerprint.message(message)],
+  )
 }
 
 // Claude Code wraps its compact summary in <summary> tags, sometimes after an <analysis> block and before a sign-off.
@@ -765,13 +767,14 @@ export function registry() {
       request: Request,
       start: number,
       continuation?: ToolContinuation,
-      skip?: { start: number; end: number },
+      skip?: readonly number[],
     ) {
       const build = (prompt: Request["prompt"]) => {
         if (request.sessionID || entry.record) return CatchUp.content(prompt, continuation?.end ?? start)
         return ConvertToClaudeMessage.content(prompt)
       }
-      // What Claude is sent leaves out a reply it wrote itself in a step stopped before it sent its input.
+      // What Claude is sent leaves out what a step stopped before it sent its input left behind it: the notices of the
+      // turns it streamed and the replies Claude wrote to them.
       const prompt = SyncDecision.withoutSkipped(request.prompt, skip)
       // Validate before opening a process: a rejected rebuild must not pair an empty process with the old record.
       let content = yield* attemptSync(() => build(prompt))
@@ -926,12 +929,13 @@ export function registry() {
 
       const saveRecord = Effect.gen(function* () {
         if (!request.sessionID || !session.persisted || !started) return
-        // Input Claude never received is left out of the record, so the next prompt's decision catches it up.
-        const unsent = userID !== undefined && !sent
+        // The record holds the whole prompt, as OpenCode replays it, and names the input Claude never received, so the
+        // next prompt's decision sends it.
+        const unsent = userID !== undefined && !sent && interrupted && !completed
         const history =
           completed || interrupted
             ? Checkpoints.build({
-                prompt: unsent ? onlyNotices(request.prompt, from, streamed) : request.prompt,
+                prompt: request.prompt,
                 previous: entry.record,
                 userID: sent ? userID : undefined,
                 reply: completed ? reply : [],
@@ -945,7 +949,7 @@ export function registry() {
           claudeSessionID: session.id,
           history,
           interrupted: interrupted && !completed,
-          ...(unsent && interrupted && !completed ? { unsent: true } : {}),
+          ...(unsent ? { unsentMessages: unsentHashes(prompt, from, streamed) } : {}),
           ...(compactions ? { compactions } : {}),
           ...(mark !== undefined ? { compacted: mark } : {}),
         }
@@ -1084,7 +1088,7 @@ export function registry() {
         return 0
       })
 
-      // The reply a stopped step streamed before its unsent input is Claude's own, when the decision's start stands.
+      // The notices and replies around a stopped step's unsent input are Claude's own, when the decision's start stands.
       const skip = entry.record && start === decision.start && "skip" in decision ? decision.skip : undefined
       const live = entry.process
       if (!live || !live.session.running || !live.waiting) return { start, continuation: undefined, skip }

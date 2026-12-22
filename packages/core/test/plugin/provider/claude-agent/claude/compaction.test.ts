@@ -11,6 +11,7 @@ import { ClaudeSessions } from "@opencode/core/plugin/provider/claude-agent/clau
 import { ClaudeAgentLanguageModel } from "@opencode/core/plugin/provider/claude-agent/language-model/claude-agent-language-model"
 import { RequestKind } from "@opencode/core/plugin/provider/claude-agent/language-model/request-kind"
 import { SyncDecision } from "@opencode/core/plugin/provider/claude-agent/sync/decide"
+import { Fingerprint } from "@opencode/core/plugin/provider/claude-agent/sync/fingerprint"
 import { SessionRecord } from "@opencode/core/plugin/provider/claude-agent/sync/record"
 import { Provider } from "@opencode/core/provider"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -668,6 +669,43 @@ const ownText = ownTurn
   .join("")
 const notification = backgroundTurn.find((message) => message.subtype === "task_notification")
 
+// The hash of the recall prompt as OpenCode sends it, as a record lists it when Claude never received it
+const recallHash = () => Fingerprint.message({ role: "user", content: [{ type: "text", text: RECALL! }] })
+
+// Claude's own turn again with fresh IDs, as a later turn Claude starts on its own; `end` is its result's index.
+function laterOwnTurn() {
+  const ids = new Map<string, string>()
+  const fresh = (uuid: string) => ids.get(uuid) ?? ids.set(uuid, crypto.randomUUID()).get(uuid)!
+  const messages = ownTurn.map((message) => (message.uuid ? { ...message, uuid: fresh(message.uuid) } : message))
+  return { messages, end: messages.findIndex((message) => message.type === "result"), first: fresh(ownFirst.uuid) }
+}
+
+// Starts a step that streams Claude's turn `claudeTurn` with the prompt steered in after its notice, and stops it once
+// it waits for Claude's next turn to end.
+const stopWaiting = Effect.fn(function* (
+  model: LanguageModelV3,
+  prompt: LanguageModelV3Prompt,
+  claudeTurn: string,
+) {
+  const asking = yield* Effect.promise(() =>
+    model.doStream({
+      prompt,
+      headers: { [RequestKind.SESSION_HEADER]: "session-a", [RequestKind.HEADER]: "primary" },
+      providerOptions: {
+        "claude-agent": {
+          [ClaudeAgentLanguageModel.CLAUDE_TURN_OPTION]: [claudeTurn],
+          [ClaudeAgentLanguageModel.CLAUDE_TURN_INPUT_OPTION]: true,
+        },
+      },
+    }),
+  )
+  yield* Effect.promise(settle)
+  yield* Effect.promise(() => asking.stream.cancel())
+  yield* Effect.promise(settle)
+})
+
+const text = (value: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text: value }] })
+
 describe("turns Claude starts on its own in native mode", () => {
   it.effect("a finished background shell is admitted as OpenCode's notice, and its step streams Claude's turn", () =>
     Effect.gen(function* () {
@@ -961,10 +999,10 @@ describe("turns Claude starts on its own in native mode", () => {
       yield* Effect.promise(() => asking.stream.cancel())
       yield* Effect.promise(settle)
       expect(userMessages(run)).toHaveLength(1)
-      // The record does not claim Claude received the prompt: its last checkpoint is the notice, with no message ID.
+      // The record holds the whole prompt and marks the prompt as never sent, so its group names no Claude message.
       const stopped = yield* record(test.storage)
       expect(stopped.interrupted).toBe(true)
-      expect(stopped.unsent).toBe(true)
+      expect(stopped.unsentMessages).toEqual([recallHash()])
       expect(stopped.history!.at(-1)!.claudeMessageID).toBeUndefined()
       yield* Effect.promise(async () => {
         for (const message of next.slice(end)) await run.send(message)
@@ -987,9 +1025,149 @@ describe("turns Claude starts on its own in native mode", () => {
       expect(userMessages(run).at(-1).message.content).toEqual([{ type: "text", text: RECALL }])
       expect(claude.runs).toHaveLength(1)
       // The record now holds the prompt as received.
+      expect(JSON.stringify(userMessages(run))).not.toContain("<conversation-checkpoint>")
       const after = yield* record(test.storage)
-      expect(after.unsent).toBeUndefined()
+      expect(after.unsentMessages).toBeUndefined()
       expect(after.history!.at(-2)!.claudeMessageID).toBe(userMessages(run).at(-1).uuid)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("a step stopped with its prompt before the notice leaves that prompt to the same Claude session", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 3 }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 2 }),
+        FakeClaude.expectInterrupt(),
+      ])
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      const model = spy(test.model)
+      const started = yield* turn(model.model, [user(BACKGROUND!)])
+      const notice = yield* Effect.promise(() => ops.noticed)
+      const run = claude.runs[0]!
+      const second = laterOwnTurn()
+      yield* Effect.promise(async () => {
+        for (const message of second.messages.slice(0, second.end)) await run.send(message)
+        await settle()
+      })
+      expect(ops.notices).toHaveLength(2)
+      // OpenCode put the prompt before the notice: [RECALL, n1]. The step streams Claude's first turn and is stopped
+      // while the prompt waits behind Claude's second.
+      yield* stopWaiting(
+        test.model,
+        [
+          ...model.prompts[0]!,
+          { role: "assistant", content: [{ type: "text", text: said(started) }] },
+          text(RECALL!),
+          text(notice.text),
+        ],
+        ownFirst.uuid,
+      )
+      expect(userMessages(run)).toHaveLength(1)
+      const stopped = yield* record(test.storage)
+      expect(stopped.interrupted).toBe(true)
+      expect(stopped.unsentMessages).toEqual([recallHash()])
+      expect(stopped.history!.at(-1)!.claudeMessageID).toBeUndefined()
+      yield* Effect.promise(async () => {
+        for (const message of second.messages.slice(second.end)) await run.send(message)
+        await settle()
+      })
+      // The second notice's step streams Claude's second turn, then sends the prompt as a prompt to the same process.
+      model.claudeTurn = second.first
+      const resumed = yield* turn(model.model, [
+        user(BACKGROUND!),
+        ...reply(started),
+        user(RECALL!),
+        user(notice.text),
+        { role: "assistant", content: [{ type: "text", text: ownText }] },
+        user(ops.notices[1]!.text),
+      ])
+      expect(said(resumed)).toContain("LANTERN")
+      expect(claude.runs).toHaveLength(1)
+      expect(userMessages(run)).toHaveLength(2)
+      expect(userMessages(run).at(-1).message.content).toEqual([{ type: "text", text: RECALL }])
+      expect(JSON.stringify(userMessages(run))).not.toContain("<conversation-checkpoint>")
+      const after = yield* record(test.storage)
+      expect(after.unsentMessages).toBeUndefined()
+      expect(after.history!.at(-2)!.claudeMessageID).toBe(userMessages(run).at(-1).uuid)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("a prompt left unsent by two stopped steps goes to the same Claude session with the next prompt", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup({ recording: RECORDING }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 3 }),
+        FakeClaude.expectTurn({ recording: RECORDING, index: 2 }),
+        FakeClaude.expectInterrupt(),
+      ])
+      const ops = operations()
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, undefined, ops.session)
+      const model = spy(test.model)
+      const started = yield* turn(model.model, [user(BACKGROUND!)])
+      const notice = yield* Effect.promise(() => ops.noticed)
+      const run = claude.runs[0]!
+      const send = (messages: readonly unknown[]) =>
+        Effect.promise(async () => {
+          for (const message of messages) await run.send(message)
+          await settle()
+        })
+      const second = laterOwnTurn()
+      const third = laterOwnTurn()
+      const prefix: LanguageModelV3Prompt = [
+        ...model.prompts[0]!,
+        { role: "assistant", content: [{ type: "text", text: said(started) }] },
+      ]
+      // [n1, RECALL] stopped while the prompt waits behind Claude's second turn
+      yield* send(second.messages.slice(0, second.end))
+      const first: LanguageModelV3Prompt = [...prefix, text(notice.text), text(RECALL!)]
+      yield* stopWaiting(test.model, first, ownFirst.uuid)
+      yield* send(second.messages.slice(second.end))
+      // The second notice's step streams Claude's second turn and is stopped too, behind Claude's third turn.
+      yield* send(third.messages.slice(0, third.end))
+      expect(ops.notices).toHaveLength(3)
+      const resumed: LanguageModelV3Prompt = [
+        ...first,
+        { role: "assistant", content: [{ type: "text", text: ownText }] },
+        text(ops.notices[1]!.text),
+      ]
+      yield* stopWaiting(test.model, resumed, second.first)
+      expect(userMessages(run)).toHaveLength(1)
+      const stopped = yield* record(test.storage)
+      expect(stopped.interrupted).toBe(true)
+      expect(stopped.unsentMessages).toEqual([recallHash()])
+      expect(SyncDecision.decide([...resumed, { role: "assistant", content: [{ type: "text", text: ownText }] }], stopped)
+        .kind).toBe("continue")
+      yield* send(third.messages.slice(third.end))
+      // The next prompt, steered in after the third notice, streams Claude's third turn and sends the prompt never sent
+      // and then its own, as prompts to the same process.
+      model.claudeTurn = third.first
+      model.claudeTurnInput = true
+      const next = yield* turn(model.model, [
+        user(BACKGROUND!),
+        ...reply(started),
+        user(notice.text),
+        user(RECALL!),
+        { role: "assistant", content: [{ type: "text", text: ownText }] },
+        user(ops.notices[1]!.text),
+        { role: "assistant", content: [{ type: "text", text: ownText }] },
+        user(ops.notices[2]!.text),
+        user("Next"),
+      ])
+      expect(said(next)).toContain("LANTERN")
+      expect(claude.runs).toHaveLength(1)
+      expect(userMessages(run)).toHaveLength(2)
+      expect(userMessages(run).at(-1).message.content).toEqual([
+        { type: "text", text: RECALL },
+        { type: "text", text: "Next" },
+      ])
+      expect(JSON.stringify(userMessages(run))).not.toContain("<conversation-checkpoint>")
+      expect((yield* record(test.storage)).unsentMessages).toBeUndefined()
       yield* test.registry.close()
       claude.check()
     }),
