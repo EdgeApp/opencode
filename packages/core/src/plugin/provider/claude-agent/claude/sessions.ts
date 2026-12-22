@@ -131,10 +131,6 @@ interface Entry {
   maxOutputTokens?: number
 }
 
-// Claude Code wraps its compact summary in <summary> tags, sometimes after an <analysis> block and before a sign-off.
-// Markdown would take the opening tag and the paragraph after it as an HTML block and hide them, so OpenCode keeps the
-// summary as Claude Code shows it: the analysis dropped and the tags replaced by their text.
-// The prompt without one new user message for each given notice text, so indexes before `start` keep their place.
 // The indexes at or after `start` of the user messages that are these notices, each text matched once.
 function noticeIndexes(prompt: Request["prompt"], start: number, texts: readonly string[]) {
   const left = [...texts]
@@ -150,6 +146,7 @@ function noticeIndexes(prompt: Request["prompt"], start: number, texts: readonly
   return found
 }
 
+// The prompt without one new user message for each given notice text, so indexes before `start` keep their place.
 export function withoutNotices(prompt: Request["prompt"], start: number, texts: readonly string[]): Request["prompt"] {
   const notices = noticeIndexes(prompt, start, texts)
   return prompt.filter((_, index) => !notices.has(index))
@@ -167,6 +164,9 @@ export function onlyNotices(prompt: Request["prompt"], start: number, texts: rea
   return prompt.filter((_, index) => index < start || notices.has(index))
 }
 
+// Claude Code wraps its compact summary in <summary> tags, sometimes after an <analysis> block and before a sign-off.
+// Markdown would take the opening tag and the paragraph after it as an HTML block and hide them, so OpenCode keeps the
+// summary as Claude Code shows it: the analysis dropped and the tags replaced by their text.
 export function summaryText(summary: string) {
   return summary
     .replace(/<analysis>[\s\S]*?<\/analysis>/, "")
