@@ -32,6 +32,7 @@
   [36mauth[0m               manage integrations and credentials
   [36mmcp[0m                Manage MCP (Model Context Protocol) servers
   [36mplugin[0m             Manage plugins
+  [36mclaude[0m             Serve Claude Code accounts through OpenCode
   [36mmodels[0m             List all available models
   [36mstats[0m              Show shareable usage statistics
   [36mmini[0m               Start the minimal interactive interface

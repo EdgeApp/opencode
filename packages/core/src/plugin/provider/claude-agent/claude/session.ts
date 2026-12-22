@@ -11,11 +11,41 @@ interface Turn {
   readonly messages: SDKMessage[]
   wake?: () => void
   finished: boolean
+  // A turn Claude started on its own (a finished background task, a wake-up), keyed by its first message's uuid
+  readonly claude?: string
+}
+
+export interface Observer {
+  // Called when the process starts or stops having background work Claude Code counts as activity.
+  readonly background?: (busy: boolean) => void
+  // Native mode: every message Claude Code sends, after the turn it opens is reported and before it is routed. Keep
+  // only what is needed.
+  readonly message?: (message: SDKMessage) => void
+  // Native mode: Claude started a turn with no OpenCode prompt. Its messages wait for `readTurn`.
+  readonly turn?: (first: SDKMessage & { readonly uuid: string }) => void
 }
 
 export type Interface = Awaited<ReturnType<typeof start>>
 
-export async function start(options: Options) {
+// Names one turn for `interrupt`.
+export type TurnRef = Pick<Readonly<Turn>, "finished">
+
+// Finished turns of Claude's own kept for a step to stream. One whose notice never reaches a step (removed from
+// OpenCode's queue) goes once newer ones push past this.
+const MAX_UNREAD_TURNS = 8
+
+// Messages that open a turn Claude starts on its own. Status, hook, progress and background subagent messages do not.
+const opensTurn = (message: SDKMessage): message is SDKMessage & { readonly uuid: string } =>
+  (message.type === "user" || message.type === "assistant" || message.type === "stream_event") &&
+  message.parent_tool_use_id === null &&
+  typeof message.uuid === "string"
+
+export async function start(
+  options: Options,
+  observer: Observer = {},
+  // In native mode a turn closes at its result, and messages outside a turn are routed instead of buffered.
+  native = false,
+) {
   const { query } = await ClaudeSDK.load()
   let input!: ReadableStreamDefaultController<SDKUserMessage>
   const prompt = new ReadableStream<SDKUserMessage>({
@@ -31,6 +61,9 @@ export async function start(options: Options) {
   let failure: unknown
   let stopping: Promise<void> | undefined
   let persisted = false
+  let background = false
+  // Claude-started turns not yet streamed, in order. A step streams one and drops it.
+  const claudeTurns = new Map<string, Turn>()
   const ready = session.initializationResult().then((init): ClaudeProbe.Result => {
     const error = ClaudeProbe.versionError(init.claude_code_version)
     if (error) throw error
@@ -50,12 +83,35 @@ export async function start(options: Options) {
   async function readAll() {
     try {
       for await (const message of session) {
+        // With no turn open, only a top-level message starts one, Claude's own. Nothing else is kept between turns.
+        // The turn is reported before its first message is observed.
+        if (native && !turn && opensTurn(message)) {
+          turn = { drained: Promise.withResolvers<void>(), messages: [], finished: false, claude: message.uuid }
+          claudeTurns.set(message.uuid, turn)
+          for (const [uuid, unread] of claudeTurns) {
+            if (claudeTurns.size <= MAX_UNREAD_TURNS) break
+            if (unread.finished) dropTurn(uuid)
+          }
+          observer.turn?.(message)
+        }
+        if (native) observer.message?.(message)
         if (turn) {
           turn.messages.push(message)
           turn.wake?.()
         }
+        if (message.type === "system" && message.subtype === "background_tasks_changed") {
+          // Each message replaces the whole set. Ambient tasks, such as watchers, are not activity.
+          const busy = message.tasks.some((task) => !task.ambient)
+          if (busy !== background) {
+            background = busy
+            observer.background?.(busy)
+          }
+        }
         if (message.type === "assistant" || message.type === "result") persisted = true
-        if (message.type === "result") finishTurn()
+        if (message.type === "result") {
+          finishTurn()
+          if (native) turn = undefined
+        }
       }
     } catch (error) {
       failure = error
@@ -67,9 +123,12 @@ export async function start(options: Options) {
   }
   const pump = readAll()
 
-  async function interrupt() {
+  // With `only`, a turn from `current` or `turnOf`, interrupts that turn alone: a turn Claude opened after it ended
+  // keeps running.
+  async function interrupt(only?: TurnRef) {
     const active = turn
     if (!active || active.finished || ended) return
+    if (only !== undefined && active !== only) return
     await session.interrupt()
     // interrupt() resolves before the result and transcript flush, so wait for the drain before another turn starts.
     await active.drained.promise
@@ -95,11 +154,38 @@ export async function start(options: Options) {
     return stopping
   }
 
+  // False, sending nothing, while Claude runs a turn of its own: a prompt sent then would be read as that turn's reply.
+  // Wait with `ownTurnEnded` and try again.
   function begin(content: SDKUserMessage["message"]["content"], uuid = crypto.randomUUID()) {
     if (ended || stopping) throw failure ?? new Error("Claude Code session has stopped")
+    if (turn?.claude && !turn.finished) return false
     if (turn && !turn.finished) throw new Error("Claude Code is still finishing the previous turn")
     turn = { drained: Promise.withResolvers<void>(), messages: [], finished: false }
     input.enqueue({ type: "user", uuid, message: { role: "user", content }, parent_tool_use_id: null })
+    return true
+  }
+
+  function ownTurnEnded() {
+    return turn?.claude && !turn.finished ? turn.drained.promise : Promise.resolve()
+  }
+
+  // Streams a turn Claude started on its own to its result, from its buffer and then as it arrives.
+  async function readTurn(uuid: string, emit: (message: SDKMessage) => void) {
+    const active = claudeTurns.get(uuid)
+    if (!active) return
+    try {
+      return await read(active, emit, [])
+    } finally {
+      claudeTurns.delete(uuid)
+      active.messages.length = 0
+    }
+  }
+
+  // Claude's turns that no step will stream, such as one whose notice OpenCode could not admit.
+  function dropTurn(uuid: string) {
+    const active = claudeTurns.get(uuid)
+    claudeTurns.delete(uuid)
+    if (active) active.messages.length = 0
   }
 
   async function readStep(
@@ -108,11 +194,19 @@ export async function start(options: Options) {
   ): Promise<SDKResultMessage | "tools"> {
     const active = turn
     if (!active) throw new Error("No Claude turn to read")
+    return read(active, emit, tools)
+  }
+
+  async function read(
+    active: Turn,
+    emit: (message: SDKMessage) => void,
+    tools: readonly LanguageModelV3FunctionTool[],
+  ): Promise<SDKResultMessage | "tools"> {
     let calledTools = false
     while (true) {
       const message = active.messages.shift()
       if (!message) {
-        if (ended) throw failure ?? new Error("Claude Code stopped before finishing its reply")
+        if (ended || active.finished) throw failure ?? new Error("Claude Code stopped before finishing its reply")
         await new Promise<void>((resolve) => {
           active.wake = resolve
         })
@@ -144,11 +238,29 @@ export async function start(options: Options) {
     get persisted() {
       return persisted
     },
+    get background() {
+      return background
+    },
     get running() {
       return !!turn && !turn.finished
     },
+    // Claude is running a turn of its own that no step has finished streaming. A finished one waiting for its step only
+    // holds its messages, so it keeps the process from no retirement.
+    get ownTurn() {
+      for (const item of claudeTurns.values()) if (!item.finished) return true
+      return false
+    },
+    hasTurn: (uuid: string) => claudeTurns.has(uuid),
+    // The turn open now, and a Claude-started turn by its uuid, for `interrupt` to name.
+    get current(): TurnRef | undefined {
+      return turn
+    },
+    turnOf: (uuid: string): TurnRef | undefined => claudeTurns.get(uuid),
     begin,
+    ownTurnEnded,
     readStep,
+    readTurn,
+    dropTurn,
     addUser(content: SDKUserMessage["message"]["content"], uuid: NonNullable<SDKUserMessage["uuid"]>) {
       input.enqueue({
         type: "user",

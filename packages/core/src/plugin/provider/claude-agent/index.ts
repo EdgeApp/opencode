@@ -1,4 +1,5 @@
 import { define } from "@opencode/plugin/effect/plugin"
+import { Session } from "@opencode/schema/session"
 import { Effect, Option, Stream } from "effect"
 import { ClaudeAccounts } from "./claude/accounts.js"
 import { ClaudeIO } from "./claude/io.js"
@@ -9,8 +10,13 @@ import { ClaudeInstructions } from "./instructions.js"
 import { ClaudeIntegration } from "./integration.js"
 import { ClaudeProvider } from "./provider.js"
 import { ClaudeSessionHooks } from "./session.js"
+import { NativePermission } from "./tools/native-permission.js"
 import { ClaudeWebSearchProvider } from "./websearch.js"
 import { Environment } from "../../../environment/index.js"
+import { Form } from "../../../form.js"
+import { LocationLifecycle } from "../../../location-lifecycle.js"
+import { Permission } from "../../../permission.js"
+import { PermissionSaved } from "../../../permission/saved.js"
 import type { PluginInternal } from "../../internal.js"
 
 export const ID = "opencode.provider.claude-agent"
@@ -31,7 +37,41 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
         () => ClaudeProvider.connection(ctx),
         () => ClaudeProvider.configDirs(ctx),
       )
-      const sessions = yield* registry.attach({ io, status, storage: ctx.storage, directory: ctx.location.directory })
+      const lifecycle = yield* Effect.serviceOption(LocationLifecycle.Service)
+      // The plugin is internal, so native chats show Claude's questions with core's form service, as the question tool does.
+      const forms = yield* Form.Service
+      // A prompt Claude Code raised is settled only by an "always" saved through OpenCode's prompt, not agent defaults.
+      const saved = yield* PermissionSaved.Service
+      yield* ctx.permission.hook(
+        "evaluate",
+        NativePermission.evaluate(
+          () =>
+            saved
+              .list({ projectID: ctx.location.project.id })
+              .pipe(
+                Effect.map((items) =>
+                  items.map((item) => ({ action: item.action, resource: item.resource, effect: "allow" as const })),
+                ),
+              ),
+          yield* Permission.evaluateOptions,
+        ),
+      )
+      const sessions = yield* registry.attach({
+        io,
+        status,
+        storage: ctx.storage,
+        directory: ctx.location.directory,
+        retain: Option.getOrUndefined(Option.map(lifecycle, (service) => service.retain)),
+        ask: { assert: ctx.permission.assert, forms },
+        session: {
+          compact: (sessionID) => ctx.session.compact({ sessionID: Session.ID.make(sessionID) }),
+          synthetic: (notice) => ctx.session.synthetic({ ...notice, sessionID: Session.ID.make(notice.sessionID) }),
+          metadata: (sessionID) =>
+            ctx.session.get({ sessionID: Session.ID.make(sessionID) }).pipe(Effect.map((session) => session.metadata)),
+          setMetadata: (sessionID, metadata) =>
+            ctx.session.update({ sessionID: Session.ID.make(sessionID), metadata: metadata as Session.Metadata }),
+        },
+      })
       yield* ctx.event
         .subscribe({
           types: [
@@ -63,7 +103,7 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
       yield* ClaudeProvider.register(ctx, status, io)
       yield* ClaudeIntegration.register(ctx, status)
       yield* ClaudeAISDK.register(ctx, sessions)
-      yield* ClaudeSessionHooks.register(ctx)
+      yield* ClaudeSessionHooks.register(ctx, sessions)
       yield* ClaudeInstructions.register(ctx)
       yield* ClaudeWebSearchProvider.register(ctx, io)
     }),

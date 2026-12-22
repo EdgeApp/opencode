@@ -15371,6 +15371,19 @@ impl crate::TaggedError for SessionBusyError {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionRevertRefusedError {
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub message: String,
+}
+
+impl crate::TaggedError for SessionRevertRefusedError {
+    const TAG: &'static str = "SessionRevertRefusedError";
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct UnknownError {
     #[serde(rename = "_tag")]
     pub tag: String,

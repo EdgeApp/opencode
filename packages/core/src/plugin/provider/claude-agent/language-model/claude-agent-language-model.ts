@@ -6,12 +6,18 @@ import type {
   LanguageModelV3FunctionTool,
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
+import type { ClaudeQueryOptions } from "../claude/query-options.js"
 import type { ClaudeSessions } from "../claude/sessions.js"
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk"
 import { Provider } from "@opencode/schema/provider"
 import { ConvertClaudeStream } from "./convert-claude-stream.js"
 import { RequestKind } from "./request-kind.js"
 import { ClaudeSystemPrompt } from "./system-prompt.js"
+
+// The request options the native `context` hook sets for a step carrying notices of turns Claude started on its own:
+// the turns' uuids, oldest first, and whether the step also carries other input Claude has not received.
+export const CLAUDE_TURN_OPTION = "claudeCodeTurn"
+export const CLAUDE_TURN_INPUT_OPTION = "claudeCodeTurnInput"
 
 export interface Dependencies {
   readonly run: (request: ClaudeSessions.Request, signal: AbortSignal) => Promise<void>
@@ -26,6 +32,8 @@ export class Model implements LanguageModelV3 {
     readonly modelId: string,
     readonly dependencies: Dependencies,
     readonly connection: Readonly<Record<string, string>> = {},
+    // The provider's native-harness settings, when it runs Claude Code natively
+    readonly native?: ClaudeQueryOptions.Native,
   ) {}
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<never> {
@@ -55,7 +63,13 @@ export class Model implements LanguageModelV3 {
     const sourceID = primary ? headers[RequestKind.FORK_HEADER] : branch ? session : undefined
     // Branches offer the chat's tools and system prompt so Claude reuses the chat's prompt cache.
     const offered = primary || branch ? tools : []
-    const convert = ConvertClaudeStream.make(offered)
+    // Only the chat's own turns run natively. Titles and branches are OpenCode's own side calls.
+    const native = primary ? this.native : undefined
+    const turns = settings?.[CLAUDE_TURN_OPTION]
+    const claudeTurns =
+      native && Array.isArray(turns) ? turns.filter((turn): turn is string => typeof turn === "string") : undefined
+    const claudeTurnInput = settings?.[CLAUDE_TURN_INPUT_OPTION] === true
+    const convert = ConvertClaudeStream.make(offered, native !== undefined)
     // Titles are standalone tasks, so OpenCode's system prompt replaces Claude Code's.
     const system =
       primary || branch ? ClaudeSystemPrompt.make(agent, instructions) : ClaudeSystemPrompt.utility(options.prompt)
@@ -76,9 +90,16 @@ export class Model implements LanguageModelV3 {
               system,
               prompt: options.prompt,
               tools: offered,
+              native,
+              claudeTurns,
+              claudeTurnInput,
               emit: (message) => {
                 if (cancelled) return
                 for (const part of convert(message)) controller.enqueue(part)
+              },
+              turnEnded: () => {
+                if (cancelled) return
+                for (const part of convert.endTurn()) controller.enqueue(part)
               },
             },
             signal,

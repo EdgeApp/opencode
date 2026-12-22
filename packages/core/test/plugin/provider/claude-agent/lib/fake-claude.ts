@@ -107,6 +107,8 @@ function recordedInput(recording: string, type: Input["type"], index: number) {
   let seen = 0
   for (const line of Recorder.load(recording)) {
     if (line.from === "sdk") {
+      // The SDK's answers to Claude's own requests, such as a hook callback, belong to the turn that asked.
+      if (found && line.message.type === "control_response") continue
       if (found) break
       const matches = type === "user" ? line.message.type === "user" : line.message.request?.subtype === "interrupt"
       if (matches && seen++ === index) found = true
@@ -197,11 +199,15 @@ export interface Run {
   readonly received: any[]
   readonly closed: Promise<void>
   readonly exit: (code: number) => Promise<void>
+  // Writes a message claude sends on its own, outside any scripted step
+  readonly send: (message: any) => Promise<void>
 }
 
 export type Fake = ReturnType<typeof make>
 
-export function make(script: readonly Step[], options?: { readonly probes?: boolean }) {
+// `stops`: answer interrupts outside the script, for processes another process's start retires at any moment. Each
+// process must be idle when it is interrupted.
+export function make(script: readonly Step[], options?: { readonly probes?: boolean; readonly stops?: boolean }) {
   const runs: Run[] = []
   const errors: string[] = []
   const transcripts = new Map<string, SessionMessage[]>()
@@ -215,6 +221,7 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
     const process = new FakeProcess()
     const closed = Promise.withResolvers<void>()
     const requestIDs = new Map<string, string>()
+    const asked = new Set<string>()
     process.once("exit", () => closed.resolve())
     const run: Run = {
       args: options.args,
@@ -226,12 +233,17 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
         // Let the SDK consume stdout's end and the process exit before the next request.
         await new Promise<void>((resolve) => setImmediate(resolve))
       },
+      async send(message) {
+        if (message.type === "control_request") asked.add(message.request_id)
+        process.stdout.write(JSON.stringify(message) + "\n")
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      },
     }
     runs.push(run)
     createInterface({ input: process.stdin }).on("line", (line) => {
       const message = JSON.parse(line)
       run.received.push(message)
-      void answer(message, process, closed.promise, run, requestIDs).catch((error) => errors.push(String(error)))
+      void answer(message, process, closed.promise, run, requestIDs, asked).catch((error) => errors.push(String(error)))
     })
     // The SDK closes stdin to stop `claude`
     process.stdin.on("end", () => process.exit(0, null))
@@ -244,6 +256,7 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
     closed: Promise<void>,
     run: Run,
     requestIDs: Map<string, string>,
+    asked: Set<string>,
   ) {
     const type =
       message.type === "user"
@@ -273,6 +286,15 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
         return
       }
     }
+    // The SDK's answer to a request the fake made on Claude's behalf outside an exchange step
+    if (!matches && message.type === "control_response" && asked.has(message.response?.request_id)) return
+    if (options?.stops && type === "interrupt" && !matches) {
+      process.stdout.write(
+        JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: message.request_id } }) +
+          "\n",
+      )
+      return
+    }
     if (!step || !matches) {
       errors.push(`unexpected ${type ?? message.type}, the next step is ${step?.type ?? "the end of the script"}`)
       return
@@ -291,7 +313,7 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
     }
     if (step.type !== "startup") {
       const output = step.type === "exchange" ? step.replies : replies(step, message.request_id)
-      for (const recorded of output) {
+      for (const [index, recorded] of output.entries()) {
         if (recorded.type === "result" && "beforeResult" in step && step.beforeResult)
           await Promise.race([step.beforeResult, closed])
         if (process.exitCode !== null || process.signalCode !== null) return
@@ -322,9 +344,29 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
           .find((arg) => arg.startsWith("--session-id=") || arg.startsWith("--resume="))
           ?.split("=")[1]
         remember(run, reply)
+        if (reply.type === "control_request") asked.add(reply.request_id)
         process.stdout.write(
           JSON.stringify(sessionID && "session_id" in reply ? { ...reply, session_id: sessionID } : reply) + "\n",
         )
+        // Claude reports itself idle right after a result. Recordings file that message under the next input, and the
+        // SDK keeps a process with hooks or callbacks open until it arrives.
+        const later = output.slice(index + 1)
+        if (
+          recorded.type === "result" &&
+          !later.some(
+            (message) =>
+              message.type === "result" || (message.subtype === "session_state_changed" && message.state === "idle"),
+          )
+        )
+          process.stdout.write(
+            JSON.stringify({
+              type: "system",
+              subtype: "session_state_changed",
+              state: "idle",
+              uuid: crypto.randomUUID(),
+              session_id: sessionID ?? reply.session_id,
+            }) + "\n",
+          )
       }
     }
     completed++
@@ -372,6 +414,9 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
       if (fork && fork.configDir !== configDir) errors.push(`removed ${sessionID} from the wrong config folder`)
       transcripts.delete(sessionID)
       removed.push(sessionID)
+    },
+    async lastMessage(sessionID: string) {
+      return transcripts.get(sessionID)?.at(-1)?.uuid
     },
     // Resolves when the SDK has requested a step, before any hold is released
     started: (step: Step) => step.started.promise,

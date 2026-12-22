@@ -2,7 +2,7 @@ export * as Checkpoints from "./checkpoints.js"
 
 import type { LanguageModelV3Prompt, LanguageModelV3TextPart, LanguageModelV3ToolCallPart } from "@ai-sdk/provider"
 import { Fingerprint } from "./fingerprint.js"
-import type { SessionRecord } from "./record.js"
+import { SessionRecord } from "./record.js"
 
 export function build(input: {
   prompt: LanguageModelV3Prompt
@@ -12,11 +12,14 @@ export function build(input: {
   messageID?: string
   toolMessages: Map<string, string>
 }) {
-  const history: SessionRecord.Checkpoint[] = []
-  const groups = Fingerprint.groups(input.prompt)
+  // The prompt lines up with the current segment. The earlier segments are copied unchanged, so every checkpoint
+  // before a compaction keeps its Claude message ID.
+  const segment = SessionRecord.current(input.previous)
+  const history: SessionRecord.Checkpoint[] = input.previous?.history?.slice(0, segment.start) ?? []
+  const groups = Fingerprint.groups(input.prompt, segment.checkpoint ? segment.history : undefined)
   for (let i = 0; i < groups.length; i++) {
     const group = groups[i]!
-    const previous = input.previous?.history?.[i]
+    const previous = segment.history[i]
     let claudeMessageID: string | undefined
     if (previous && previous.hash === group.hash) claudeMessageID = previous.claudeMessageID
     if (group.role === "tool") {
@@ -33,9 +36,8 @@ export function build(input: {
     if (isLast && input.userID) claudeMessageID = input.userID
     history.push({ hash: group.hash, claudeMessageID })
   }
-  if (input.reply.length > 0) {
-    const replyGroup = Fingerprint.groups([{ role: "assistant", content: input.reply }])[0]!
-    history.push({ hash: replyGroup.hash, claudeMessageID: input.messageID })
-  }
+  // A native turn that ran tools and wrote no text has no visible reply, as OpenCode's replayed copy has none.
+  const replyGroup = Fingerprint.groups([{ role: "assistant", content: input.reply }])[0]
+  if (replyGroup) history.push({ hash: replyGroup.hash, claudeMessageID: input.messageID })
   return history
 }

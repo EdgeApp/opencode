@@ -1,10 +1,12 @@
 export * as ClaudeQueryOptions from "./query-options.js"
 
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
-import type { Options } from "@anthropic-ai/claude-agent-sdk"
+import type { Options, PostCompactHookInput } from "@anthropic-ai/claude-agent-sdk"
+import { Result } from "effect"
 import os from "node:os"
 import path from "node:path"
 import { ToolHooks } from "../tools/hooks.js"
+import { NativePermission } from "../tools/native-permission.js"
 import { ToolNames } from "../tools/names.js"
 import type { PendingTools } from "../tools/pending.js"
 import { ToolServer } from "../tools/server.js"
@@ -37,6 +39,53 @@ const ISOLATION_ENV = {
   CLAUDE_CODE_EFFORT_LEVEL: undefined,
   // Caps every OpenCode tool call, which would fail subagents and permission prompts that run longer
   MCP_TOOL_TIMEOUT: undefined,
+}
+
+// Native mode runs Claude Code as it runs in a terminal, so only the keys OpenCode itself needs stay. Claude Code's
+// CLAUDE.md files, memory, compaction, tool search, advisor and scratchpad stay on, and nothing about its prompt or tools
+// changes mid-session.
+export const NATIVE_ENV = {
+  CLAUDE_CODE_ENTRYPOINT: ISOLATION_ENV.CLAUDE_CODE_ENTRYPOINT,
+  CLAUDE_CODE_SIMPLE: undefined,
+  CLAUDE_CODE_EFFORT_LEVEL: undefined,
+  MCP_TOOL_TIMEOUT: undefined,
+  // An inherited value would move Claude's compaction point. The account's settings.json `env` still applies.
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW: undefined,
+  // OpenCode has nowhere to show an away summary.
+  CLAUDE_CODE_ENABLE_AWAY_SUMMARY: "0",
+  // The stream converter reads streamed blocks.
+  CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+  // OpenCode records one model per assistant message.
+  CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+}
+
+export const PERMISSION_MODES = ["bypassPermissions", "default", "acceptEdits", "plan"] as const
+
+// The `harness: "native"` settings. Only chat turns use them; titles and branches keep OpenCode's harness.
+export interface Native {
+  readonly permissionMode: (typeof PERMISSION_MODES)[number]
+  readonly idleDays: number
+  readonly maxProcesses: number
+}
+
+export const NATIVE_SETTING_SOURCES: NonNullable<Options["settingSources"]> = ["user", "project", "local"]
+export const DAY_MS = 24 * 60 * 60_000
+
+// Reads the provider's harness settings once. `undefined` is OpenCode's own harness.
+export function native(settings: Readonly<Record<string, unknown>>): Result.Result<Native | undefined, Error> {
+  const harness = settings.harness ?? "opencode"
+  if (harness === "opencode") return Result.succeed(undefined)
+  if (harness !== "native") return Result.fail(new Error('Claude Agent harness must be "opencode" or "native"'))
+  const permissionMode = PERMISSION_MODES.find((mode) => mode === (settings.permissionMode ?? "bypassPermissions"))
+  if (!permissionMode)
+    return Result.fail(new Error(`Claude Agent permissionMode must be ${PERMISSION_MODES.join(", ")}`))
+  const idleDays = settings.idleDays ?? 7
+  if (typeof idleDays !== "number" || !(idleDays > 0))
+    return Result.fail(new Error("Claude Agent idleDays must be a number of days above 0"))
+  const maxProcesses = settings.maxProcesses ?? 8
+  if (typeof maxProcesses !== "number" || !Number.isInteger(maxProcesses) || maxProcesses < 1)
+    return Result.fail(new Error("Claude Agent maxProcesses must be a whole number of at least 1"))
+  return Result.succeed({ permissionMode, idleDays, maxProcesses })
 }
 
 export function connectionEnv(connection: {
@@ -123,22 +172,64 @@ export async function session(input: {
   // Side calls run without saving a transcript
   readonly persist: boolean
   readonly resume?: string
+  // Chat turns in native mode: Claude Code's own prompt, tools, settings, hooks, MCP servers and skills, as in a terminal
+  readonly native?: Native
+  // Asks OpenCode for Claude Code's permission prompts and questions in native mode
+  readonly bridge?: NativePermission.Bridge
+  // Native mode: Claude Code compacted its context, by /compact, inside a turn or while idle
+  readonly onCompact?: (input: PostCompactHookInput) => void
 }): Promise<Options> {
-  const options: Options = {
-    ...base(input),
+  const turn = {
     cwd: input.directory,
     model: input.model,
     effort: input.effort,
-    systemPrompt: input.system,
     includePartialMessages: true,
-    persistSession: input.persist,
-    hooks: ToolHooks.make(input.pending),
-    mcpServers: {},
-  }
+  } satisfies Options
+  const options: Options = input.native
+    ? {
+        ...turn,
+        pathToClaudeCodeExecutable: input.executable,
+        spawnClaudeCodeProcess: input.io.spawn,
+        env: { ...input.io.env(), ...input.connection, ...NATIVE_ENV },
+        settingSources: NATIVE_SETTING_SOURCES,
+        // Without summaries, OpenCode has no reasoning text to display
+        thinking: { type: "adaptive", display: "summarized" },
+        systemPrompt: { type: "preset", preset: "claude_code" },
+        tools: { type: "preset", preset: "claude_code" },
+        permissionMode: input.native.permissionMode,
+        // The Agent SDK requires this for bypassPermissions.
+        allowDangerouslySkipPermissions: input.native.permissionMode === "bypassPermissions" ? true : undefined,
+        // Every mode: bypass mode still asks for AskUserQuestion and ExitPlanMode, the others for what the account's
+        // own allow and deny rules leave to the user.
+        canUseTool: input.bridge && NativePermission.canUseTool(input.bridge),
+        // Every chat is a transcript that `claude --resume` can open.
+        persistSession: true,
+        // Neither compact_boundary nor the result carries the summary, so OpenCode records it from this hook.
+        hooks: {
+          PostCompact: [
+            {
+              hooks: [
+                async (hook) => {
+                  if (hook.hook_event_name === "PostCompact") input.onCompact?.(hook)
+                  return {}
+                },
+              ],
+            },
+          ],
+        },
+      }
+    : {
+        ...base(input),
+        ...turn,
+        systemPrompt: input.system,
+        persistSession: input.persist,
+        hooks: ToolHooks.make(input.pending),
+        mcpServers: {},
+      }
   if (input.maxOutputTokens !== undefined) {
     options.env = { ...options.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(input.maxOutputTokens) }
   }
-  if (input.tools.length > 0) {
+  if (!input.native && input.tools.length > 0) {
     options.mcpServers = { opencode: await ToolServer.make(input.tools, input.pending) }
     options.toolAliases = {}
     for (const tool of input.tools) {

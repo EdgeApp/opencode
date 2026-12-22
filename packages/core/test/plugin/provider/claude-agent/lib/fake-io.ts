@@ -16,5 +16,6 @@ export function make(input: {
     sessionExists: async () => true,
     fork: input.claude.fork,
     remove: input.claude.remove,
+    lastMessage: input.claude.lastMessage,
   }
 }

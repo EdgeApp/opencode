@@ -42,6 +42,7 @@ import {
   MessageNotFoundError,
   NotFoundError,
   PromptConflictError,
+  RevertRefusedError,
   ShellStartError,
   SkillNotFoundError,
   SyntheticConflictError,
@@ -126,6 +127,7 @@ export {
   MessageNotFoundError,
   NotFoundError,
   PromptConflictError,
+  RevertRefusedError,
   ShellStartError,
   SkillNotFoundError,
   SyntheticConflictError,
@@ -275,7 +277,12 @@ export interface Interface {
       files?: boolean
     }) => Effect.Effect<
       SessionSchema.Revert,
-      NotFoundError | MessageNotFoundError | BusyError | Snapshot.Error | FileSystem.DirectoryNotFoundError
+      | NotFoundError
+      | MessageNotFoundError
+      | BusyError
+      | RevertRefusedError
+      | Snapshot.Error
+      | FileSystem.DirectoryNotFoundError
     >
     readonly clear: (
       sessionID: SessionSchema.ID,

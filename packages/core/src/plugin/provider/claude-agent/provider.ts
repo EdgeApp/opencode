@@ -65,6 +65,13 @@ export const register = Effect.fn("ClaudeProvider.register")(function* (
     })
   })
 
+  // Claude Code owns a native chat's context window and compacts it itself. With an unknown window (0), OpenCode never
+  // starts its own compaction or trims output to fit one.
+  yield* ctx.model.transform((models) => {
+    if (models.provider.get(ID)?.provider.settings?.harness !== "native") return
+    for (const model of models.list(ID)) model.limit = { ...model.limit, context: 0 }
+  })
+
   const checked = new Set<string>()
   yield* status.updates.pipe(
     Stream.runForEach((state) =>

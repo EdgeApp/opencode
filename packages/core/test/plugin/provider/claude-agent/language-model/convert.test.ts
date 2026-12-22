@@ -19,6 +19,148 @@ function firstToolReply(tools: readonly LanguageModelV3FunctionTool[]) {
   return parts
 }
 
+// A native recording's first turn, through its result, as one chat turn converts it.
+function nativeTurn(recording: string, native = true) {
+  const convert = ConvertClaudeStream.make([], native)
+  const parts: LanguageModelV3StreamPart[] = []
+  for (const line of Recorder.load(recording)) {
+    if (line.from !== "claude" || line.message.type === "control_response") continue
+    parts.push(...convert(line.message as SDKMessage))
+    if (line.message.type === "result") break
+  }
+  return parts
+}
+
+function toolResultMessage(content: unknown, isError?: boolean) {
+  return {
+    type: "user",
+    parent_tool_use_id: null,
+    session_id: "native",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_a", content, is_error: isError }] },
+  } as unknown as SDKMessage
+}
+
+function nativeCall() {
+  const convert = ConvertClaudeStream.make([], true)
+  convert({
+    type: "assistant",
+    uuid: "assistant-a",
+    session_id: "native",
+    parent_tool_use_id: null,
+    message: {
+      id: "msg_a",
+      type: "message",
+      role: "assistant",
+      model: "haiku",
+      content: [{ type: "tool_use", id: "toolu_a", name: "Bash", input: { command: "false" } }],
+      stop_reason: "tool_use",
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+  } as unknown as SDKMessage)
+  return convert
+}
+
+describe("Claude Code's own tools in native mode", () => {
+  test("each call is a provider-executed tool call on OpenCode's tool, and only the result ends the step", () => {
+    const parts = nativeTurn("native-tools")
+    const calls = parts.filter((part) => part.type === "tool-call")
+    expect(calls.map((part) => [part.toolName, part.providerExecuted, part.providerMetadata])).toEqual([
+      [
+        "read",
+        true,
+        { "claude-agent": { sessionID: expect.any(String), messageID: expect.any(String), nativeTool: "Read" } },
+      ],
+      [
+        "shell",
+        true,
+        { "claude-agent": { sessionID: expect.any(String), messageID: expect.any(String), nativeTool: "Bash" } },
+      ],
+    ])
+    expect(JSON.parse(calls[0]!.input)).toEqual({ path: "/tmp/opencode/red.png" })
+    expect(JSON.parse(calls[1]!.input)).toEqual({ command: "echo native-ok", description: expect.any(String) })
+    const finishes = parts.filter((part) => part.type === "finish")
+    expect(finishes).toHaveLength(1)
+    expect(finishes[0]).toMatchObject({ finishReason: { unified: "stop" } })
+    expect(parts.at(-1)?.type).toBe("finish")
+    const text = parts.flatMap((part) => (part.type === "text-delta" ? [part.delta] : [])).join("")
+    expect(text).toBe("Starting.The image is a solid, pure red.Done.")
+  })
+
+  test("each result settles its call, with text, image content and errors as Claude Code reported them", () => {
+    const parts = nativeTurn("native-tools")
+    const calls = parts.filter((part) => part.type === "tool-call")
+    const results = parts.filter((part) => part.type === "tool-result")
+    expect(results.map((part) => [part.toolCallId, part.toolName])).toEqual(
+      calls.map((part) => [part.toolCallId, part.toolName]),
+    )
+    expect(results[0]).toMatchObject({
+      isError: false,
+      result: {
+        type: "content",
+        value: [{ type: "file", mime: "image/png", uri: expect.stringMatching(/^data:image\/png;base64,iVBOR/) }],
+      },
+    })
+    expect(results[1]).toMatchObject({ isError: false, result: { type: "text", value: "native-ok" } })
+    // Each result follows its call, before the text Claude wrote after it.
+    const order = parts.flatMap((part) => (part.type === "tool-call" || part.type === "tool-result" ? [part.type] : []))
+    expect(order).toEqual(["tool-call", "tool-result", "tool-call", "tool-result"])
+
+    expect(nativeCall()(toolResultMessage("Exit code 1", true))).toEqual([
+      {
+        type: "tool-result",
+        toolCallId: "toolu_a",
+        toolName: "shell",
+        result: { type: "error", value: "Exit code 1" },
+        isError: true,
+      },
+    ])
+    expect(
+      nativeCall()(
+        toolResultMessage([
+          { type: "text", text: "one" },
+          { type: "text", text: "two" },
+        ]),
+      ),
+    ).toMatchObject([{ result: { type: "text", value: "one\ntwo" }, isError: false }])
+    const document = { type: "document", source: { type: "text", media_type: "text/plain", data: "doc" } }
+    expect(nativeCall()(toolResultMessage([document]))).toMatchObject([
+      { result: { type: "text", value: JSON.stringify(document) } },
+    ])
+    expect(nativeCall()(toolResultMessage(undefined))).toMatchObject([{ result: { type: "text", value: "" } }])
+    // A result for a call this turn did not report, or reported twice, is not Claude's own tool result.
+    const convert = nativeCall()
+    expect(convert(toolResultMessage("once"))).toHaveLength(1)
+    expect(convert(toolResultMessage("again"))).toEqual([])
+  })
+
+  test("subagent messages emit nothing; the Agent call and its final report show once on the generic row", () => {
+    const parts = nativeTurn("native-agent")
+    const calls = parts.filter((part) => part.type === "tool-call")
+    expect(calls.map((part) => part.toolName)).toEqual(["Agent", "skill"])
+    expect(JSON.parse(calls[0]!.input)).toMatchObject({ subagent_type: "general-purpose", run_in_background: false })
+    expect(JSON.parse(calls[1]!.input)).toEqual({ id: "hello-check" })
+    const results = parts.filter((part) => part.type === "tool-result")
+    expect(results.map((part) => part.toolName)).toEqual(["Agent", "skill"])
+    expect(JSON.stringify(results[0]!.result)).toContain("sub-ok")
+    // The subagent's own Bash call and its reply text stay inside the Agent call.
+    const subagent = Recorder.load("native-agent").flatMap((line) =>
+      line.from === "claude" && line.message.type === "assistant" && line.message.parent_tool_use_id
+        ? line.message.message.content.flatMap((block: { type: string; id?: string }) =>
+            block.type === "tool_use" ? [block.id] : [],
+          )
+        : [],
+    )
+    expect(subagent).toHaveLength(1)
+    expect(parts.some((part) => "toolCallId" in part && subagent.includes(part.toolCallId))).toBe(false)
+    expect(parts.filter((part) => part.type === "text-delta" && part.delta === "sub-ok")).toEqual([])
+  })
+
+  test("the default harness leaves Claude Code's own calls out of the stream", () => {
+    const parts = nativeTurn("native-tools", false)
+    expect(parts.some((part) => part.type === "tool-call" || part.type === "tool-result")).toBe(false)
+  })
+})
+
 describe("Claude conversions", () => {
   test("calls to tools we did not offer are left to Claude Code and do not end the step", () => {
     const offered = firstToolReply(TestTools.tools)

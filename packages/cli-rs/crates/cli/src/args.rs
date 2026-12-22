@@ -310,6 +310,20 @@ const LOGIN: &[Param] = &[
 const MCP_NAME: &str = "Name of the MCP server";
 const MACHINE_NAME: &str = "Name of the machine";
 const KEY: &str = "Service setting or env";
+/// `ClaudePermissionModes`.
+const CLAUDE_PERMISSION_MODES: &[&str] = &["bypassPermissions", "default", "acceptEdits", "plan"];
+const CLAUDE_ROOT: Param =
+    Param::Flag(string("root", "Directory to scan for .claude and .claude-* folders (default: the login user's home)"));
+const CLAUDE_STATE_DIR: Param = Param::Flag(string(
+    "state-dir",
+    "Directory for ports.json and the server password (default: ~/.config/opencode-claude-accounts)",
+));
+const CLAUDE_ONLY: Param =
+    Param::Flag(string("only", "Only this account folder (repeat for several)").count(Count::Repeated {
+        min: Some(0),
+        max: None,
+        optional: false,
+    }));
 
 pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
     .globals(&[PRINT_LOGS])
@@ -415,6 +429,45 @@ pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
                     "dir",
                     "Plugin directory to write opencode-plugin.d.ts and psychoscript.d.ts into; omit to print to stdout",
                 ))]),
+        ]),
+        Spec::new("claude", "Serve Claude Code accounts through OpenCode").commands(&[
+            Spec::new("accounts", "Manage one background OpenCode server per Claude account folder").commands(&[
+                Spec::new("install", "Install or update a server for each logged-in Claude account folder").params(&[
+                    Param::Flag(
+                        int("base-port", "Lowest port a new account folder gets")
+                            .check(Check::Between(1, 65_535))
+                            .count(Count::Default(Default::Int(7421))),
+                    ),
+                    CLAUDE_ROOT,
+                    CLAUDE_STATE_DIR,
+                    CLAUDE_ONLY,
+                    Param::Flag(string("binary", "OpenCode executable the servers run (default: this CLI)")),
+                    Param::Flag(
+                        choice(
+                            "permission-mode",
+                            "Claude Code permission mode for the servers' sessions",
+                            CLAUDE_PERMISSION_MODES,
+                        )
+                        .count(Count::Default(Default::Text("bypassPermissions"))),
+                    ),
+                ]),
+                Spec::new("list", "List Claude account folders and their servers")
+                    .params(&[CLAUDE_ROOT, CLAUDE_STATE_DIR]),
+                Spec::new("uninstall", "Stop and remove the account servers, keeping their data").params(&[
+                    CLAUDE_ROOT,
+                    CLAUDE_STATE_DIR,
+                    CLAUDE_ONLY,
+                ]),
+            ]),
+            Spec::new("import", "Import terminal Claude Code sessions into the account's OpenCode server")
+                .globals(&[SERVER])
+                .params(&[
+                    Param::Flag(string("config-dir", "Claude account folder (default: CLAUDE_CONFIG_DIR, else ~/.claude)")),
+                    Param::Flag(string("project", "Only sessions whose working directory is inside this path")),
+                    Param::Flag(string("since", "Only sessions changed on or after this date")),
+                    Param::Flag(string("model", "claude-agent model the imported chats use (default: the server's)")),
+                    CLAUDE_STATE_DIR,
+                ]),
         ]),
         Spec::new("models", "List all available models").globals(SERVER_FLAGS),
         Spec::new("stats", "Show shareable usage statistics").globals(SERVER_FLAGS).params(&[
@@ -667,6 +720,7 @@ pub enum Command {
     Auth(AuthArgs),
     Mcp(McpArgs),
     Plugin(PluginArgs),
+    Claude(ClaudeArgs),
     Models,
     Stats(StatsArgs),
     Mini(MiniArgs),
@@ -686,7 +740,7 @@ pub struct UpgradeArgs {
     pub check: bool,
 }
 
-// `uninstall`, `plugin`, and `serve` run the TypeScript CLI with the process arguments, which parses them again.
+// `uninstall`, `plugin`, `claude`, and `serve` run the TypeScript CLI with the process arguments, which parses them again.
 #[derive(Debug)]
 pub struct UninstallArgs;
 
@@ -816,6 +870,25 @@ pub enum PluginCommand {
     Update,
     Remove,
     Types { dir: Option<String> },
+}
+
+/// `claude accounts` and `claude import` run the TypeScript CLI with the process arguments, which parses them again.
+#[derive(Debug)]
+pub struct ClaudeArgs {
+    pub command: Option<ClaudeCommand>,
+}
+
+#[derive(Debug)]
+pub enum ClaudeCommand {
+    Accounts(Option<ClaudeAccountsCommand>),
+    Import,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClaudeAccountsCommand {
+    Install,
+    List,
+    Uninstall,
 }
 
 #[derive(Debug)]
@@ -1100,6 +1173,16 @@ fn command(path: &[&str], v: &mut Values) -> Option<Command> {
                 ["update"] => Some(PluginCommand::Update),
                 ["types"] => Some(PluginCommand::Types { dir: v.string("dir") }),
                 _ => Some(PluginCommand::Remove),
+            },
+        }),
+        ["claude", rest @ ..] => Command::Claude(ClaudeArgs {
+            command: match rest {
+                [] => None,
+                ["accounts"] => Some(ClaudeCommand::Accounts(None)),
+                ["accounts", "install"] => Some(ClaudeCommand::Accounts(Some(ClaudeAccountsCommand::Install))),
+                ["accounts", "list"] => Some(ClaudeCommand::Accounts(Some(ClaudeAccountsCommand::List))),
+                ["import"] => Some(ClaudeCommand::Import),
+                _ => Some(ClaudeCommand::Accounts(Some(ClaudeAccountsCommand::Uninstall))),
             },
         }),
         ["models"] => Command::Models,

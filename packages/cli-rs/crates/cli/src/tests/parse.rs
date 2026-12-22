@@ -300,6 +300,76 @@ fn aliases_and_values_match() {
 }
 
 #[test]
+fn claude_accounts_subcommands_parse() {
+    use crate::args::{ClaudeAccountsCommand, ClaudeCommand};
+    let accounts = |line: &[&str]| match command!(line, Command::Claude(args) => args.command) {
+        Some(ClaudeCommand::Accounts(command)) => command,
+        other => panic!("{line:?} parsed as {other:?}"),
+    };
+    assert!(matches!(command!(&["claude"], Command::Claude(args) => args.command), None));
+    assert_eq!(accounts(&["claude", "accounts"]), None);
+    assert_eq!(
+        accounts(&[
+            "claude",
+            "accounts",
+            "install",
+            "--base-port",
+            "7431",
+            "--root",
+            "/r",
+            "--only",
+            "/r/.claude-a",
+            "--only",
+            "/r/.claude-b",
+            "--binary",
+            "/bin/opencode",
+            "--permission-mode",
+            "default",
+            "--state-dir",
+            "/s",
+        ]),
+        Some(ClaudeAccountsCommand::Install)
+    );
+    assert_eq!(
+        accounts(&["claude", "accounts", "list", "--root", "/r", "--state-dir", "/s"]),
+        Some(ClaudeAccountsCommand::List)
+    );
+    assert_eq!(
+        accounts(&["claude", "accounts", "uninstall", "--root", "/r", "--only", "/r/.claude-a"]),
+        Some(ClaudeAccountsCommand::Uninstall)
+    );
+    assert!(error(&["claude", "accounts", "install", "--permission-mode", "yolo"]).contains("--permission-mode"));
+    assert!(error(&["claude", "accounts", "install", "--base-port", "0"]).contains("--base-port"));
+    assert!(error(&["claude", "accounts", "list", "--binary", "/b"]).contains("--binary"));
+}
+
+#[test]
+fn claude_import_parses() {
+    use crate::args::ClaudeCommand;
+    let import = |line: &[&str]| command!(line, Command::Claude(args) => args.command);
+    assert!(matches!(
+        import(&[
+            "claude",
+            "import",
+            "--config-dir",
+            "/r/.claude-a",
+            "--project",
+            "/p",
+            "--since",
+            "2026-12-01",
+            "--model",
+            "opus",
+            "--server",
+            "http://127.0.0.1:7421",
+        ]),
+        Some(ClaudeCommand::Import)
+    ));
+    assert!(matches!(import(&["claude", "import"]), Some(ClaudeCommand::Import)));
+    assert!(error(&["claude", "import", "--only", "/r/.claude-a"]).contains("--only"));
+    assert!(error(&["claude", "import", "--standalone"]).contains("--standalone"));
+}
+
+#[test]
 fn wizard_values_check_like_their_param() {
     let param = |path: &[&str], name: &str| {
         let spec = parse::find_path(path).pop().unwrap();

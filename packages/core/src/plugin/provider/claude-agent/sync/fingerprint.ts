@@ -33,6 +33,14 @@ function visible(message: Exclude<LanguageModelV3Message, { role: "system" }>) {
   let text = ""
   for (const part of message.content) {
     if (part.type === "reasoning") continue
+    // Claude Code's own calls and results stay in its transcript, and its recorded reply is its text alone, so the
+    // text on either side of them joins as Claude's consecutive text blocks do. Inside an assistant message a result
+    // is always a provider-executed one: results of calls OpenCode ran are lowered as separate tool messages.
+    if (
+      message.role === "assistant" &&
+      ((part.type === "tool-call" && part.providerExecuted === true) || part.type === "tool-result")
+    )
+      continue
     if (part.type === "text") {
       text += part.text
       continue

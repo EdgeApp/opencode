@@ -3321,6 +3321,22 @@ describe("SessionRunnerLLM", () => {
     })
   })
 
+  scenario("a compaction hook's failure reads as its message, without a stack", function* (s) {
+    yield* s.llm.push(TestLLM.text("Earlier answer", "text-manual-hook-history"))
+    yield* s.runPrompt("Earlier question")
+
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "compaction", () => Effect.die(new Error("Claude Code is not logged in.")))
+    const compaction = yield* s.session.compact({ sessionID })
+    yield* s.resume.pipe(Effect.exit)
+
+    expect((yield* s.messages).find((message) => message.id === compaction.id)).toMatchObject({
+      type: "compaction",
+      status: "failed",
+      error: { type: "compaction.failed", message: "Claude Code is not logged in." },
+    })
+  })
+
   scenario("preserves provider errors from manual compaction", function* (s) {
     yield* s.llm.push(TestLLM.text("Earlier answer", "text-manual-provider-history"))
     yield* s.runPrompt("Earlier question")
