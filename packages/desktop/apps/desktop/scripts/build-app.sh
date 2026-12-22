@@ -8,6 +8,10 @@
 # Environment:
 #   OPENCODE_RUNE_VERSION        (stamped into apps/desktop/Cargo.toml first)
 #   OPENCODE_RUNE_BUILD_CHANNEL  (compiled in; `opencode-desktop --version` prints both)
+#   OPENCODE_RUNE_DISABLE_UPDATER (1 compiles self-update off: the app never checks, downloads or
+#                                 offers updates, and Check for Updates shows the disabled view; for
+#                                 builds whose new versions come from rebuilding the source. Unset or
+#                                 0 builds the updater as usual.)
 #   OPENCODE_RUNE_APP_NAME       (default: "OpenCode" on stable, "OpenCode Dev" on dev/other)
 #   OPENCODE_RUNE_EXECUTABLE     (default: "OpenCode" on stable, "OpenCode Dev" on dev, "opencode-desktop" on other)
 #   OPENCODE_RUNE_SQUIRREL_BRIDGE (1 bundles the minimal Squirrel.framework ShipIt relaunch shim for
@@ -29,6 +33,13 @@
 #   OPENCODE_RUNE_KEEP_SYMBOLS   (1 ships the exe with its symbol names and writes no dSYM)
 #   OPENCODE_RUNE_BUNDLE_CLI     (0 skips bundling Contents/Resources/opencode-cli + opencode-cli.version from npm;
 #                                 default 1, matching official Desktop)
+#   OPENCODE_RUNE_CLI_FROM_SOURCE (1 bundles the CLI built from this checkout's packages/cli with Bun instead of
+#                                 the npm release, so the app's local server runs this source's engine. Its
+#                                 version is OPENCODE_CLI_VERSION, default OPENCODE_RUNE_VERSION plus the commit
+#                                 as build metadata (2.6.6-edge.1+<commit>, .dirty when packages/ outside
+#                                 desktop has uncommitted changes); its channel follows the app's (stable ->
+#                                 latest). Includes the web UI only when OPENCODE_WEB_DIR or target/web has it.
+#                                 Unset or 0 fetches from npm as usual.)
 #   OPENCODE_RUNE_LAYERS         (1 ships part of the app's code as a library in Contents/Frameworks beside a
 #                                 smaller exe (apps/desktop/layers/layers.txt), so the first launch of a new
 #                                 build waits for the largest file and not for all the code; so does a pull
@@ -59,7 +70,25 @@ set -euo pipefail
 OUT=${1:?usage: build-app.sh OUT}
 : "${OPENCODE_RUNE_VERSION:?Set OPENCODE_RUNE_VERSION}"
 : "${OPENCODE_RUNE_BUILD_CHANNEL:?Set OPENCODE_RUNE_BUILD_CHANNEL}"
+case "${OPENCODE_RUNE_DISABLE_UPDATER:-}" in
+  ''|0) unset OPENCODE_RUNE_DISABLE_UPDATER ;;
+  1) export OPENCODE_RUNE_DISABLE_UPDATER ;;
+  *) echo "OPENCODE_RUNE_DISABLE_UPDATER must be 1, 0 or unset (got '$OPENCODE_RUNE_DISABLE_UPDATER')" >&2; exit 1 ;;
+esac
+echo "updater: $([ "${OPENCODE_RUNE_DISABLE_UPDATER:-}" = 1 ] && echo 'compiled off (OPENCODE_RUNE_DISABLE_UPDATER=1)' || echo on)" >&2
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+case "${OPENCODE_RUNE_CLI_FROM_SOURCE:-}" in
+  ''|0) CLI_SOURCE_VERSION="" ;;
+  1)
+    # Read before the version stamp below edits apps/desktop/Cargo.toml.
+    cli_commit=$(git -C "$ROOT" rev-parse --short=10 HEAD)
+    cli_dirty=$(git -C "$ROOT/.." status --porcelain --untracked-files=no -- . ':!desktop' | head -1)
+    CLI_SOURCE_VERSION=${OPENCODE_CLI_VERSION:-$OPENCODE_RUNE_VERSION+$cli_commit${cli_dirty:+.dirty}}
+    command -v bun >/dev/null 2>&1 || { echo "OPENCODE_RUNE_CLI_FROM_SOURCE=1 needs bun on PATH" >&2; exit 1; }
+    echo "cli: built from source at $cli_commit as $CLI_SOURCE_VERSION" >&2
+    ;;
+  *) echo "OPENCODE_RUNE_CLI_FROM_SOURCE must be 1, 0 or unset (got '$OPENCODE_RUNE_CLI_FROM_SOURCE')" >&2; exit 1 ;;
+esac
 # Match official OpenCode channel identities, executables, and icons (packages/desktop/src/main/identity.ts).
 # Squirrel.Mac renames the installed bundle to <CFBundleExecutable>.app on update, so packaged stable/dev
 # channels keep Electron's CFBundleExecutable ("OpenCode" / "OpenCode Dev") and ship a minimal
@@ -708,8 +737,25 @@ if [ -n "$ICON_DIR" ] && [ -z "${OPENCODE_RUNE_ICON:-}" ] && [ -d "$ICON_DIR/ico
 fi
 if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ]; then
   cli_target=$([ "$target_triple" = "x86_64-apple-darwin" ] && echo darwin-x64 || echo darwin-arm64)
-  bash "$ROOT/scripts/guardrails/run-js.sh" "$ROOT/scripts/fetch-cli.mjs" \
-    --target "$cli_target" --dest "$APP/Contents/Resources" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
+  if [ -n "$CLI_SOURCE_VERSION" ]; then
+    # packages/cli/script/build.ts for this one target; fetch-cli.mjs then stages it as it stages npm's.
+    cli_build=$(mktemp -d "${TMPDIR:-/tmp}/opencode-cli-src.XXXXXX")
+    cli_web=()
+    web_dir=${OPENCODE_WEB_DIR:-$ROOT/target/web}
+    [ -f "$web_dir/index.html" ] || cli_web=(--skip-web-ui)
+    case "$OPENCODE_RUNE_BUILD_CHANNEL" in stable) cli_channel=latest ;; beta) cli_channel=beta ;; *) cli_channel=dev ;; esac
+    (cd "$ROOT/../cli" && OPENCODE_VERSION="$CLI_SOURCE_VERSION" OPENCODE_CHANNEL="$cli_channel" \
+      OPENCODE_TARGET=$([ "$cli_target" = darwin-x64 ] && echo darwin-x64-baseline || echo darwin-arm64) \
+      bun run script/build.ts --skip-install ${cli_web[@]+"${cli_web[@]}"} --outdir="$cli_build") >&2
+    cli_bin=$(find "$cli_build" -path '*/bin/opencode' -type f | head -1)
+    [ -n "$cli_bin" ] || { echo "the CLI build wrote no bin/opencode under $cli_build" >&2; exit 1; }
+    OPENCODE_RUNE_CLI_BIN="$cli_bin" bash "$ROOT/scripts/guardrails/run-js.sh" "$ROOT/scripts/fetch-cli.mjs" \
+      --target "$cli_target" --dest "$APP/Contents/Resources" --version "$CLI_SOURCE_VERSION"
+    rm -rf "$cli_build"
+  else
+    bash "$ROOT/scripts/guardrails/run-js.sh" "$ROOT/scripts/fetch-cli.mjs" \
+      --target "$cli_target" --dest "$APP/Contents/Resources" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
+  fi
 fi
 cp -R "$ROOT/apps/desktop/assets/fonts" "$ROOT/apps/desktop/assets/sounds" "$APP/Contents/Resources/"
 if [ "${OPENCODE_RUNE_BUNDLE_ASSETS:-1}" = 1 ] || [ "${OPENCODE_RUNE_BUNDLE_I18N:-0}" = 1 ]; then
