@@ -29,6 +29,8 @@ interface Input extends Gates {
   readonly type: "user" | "interrupt"
   readonly replies: readonly any[]
   readonly beforeResult?: Promise<void>
+  // The recorded prompt's uuid, which Claude Code stamped on its turn
+  readonly prompt?: string
 }
 
 interface Exchange extends Gates {
@@ -103,6 +105,7 @@ export function expectStartup(input?: {
 // deliberately splits at the interrupt: its receipt arrives before the remaining assistant events/result.
 function recordedInput(recording: string, type: Input["type"], index: number) {
   const replies: any[] = []
+  let prompt: string | undefined
   let found = false
   let seen = 0
   for (const line of Recorder.load(recording)) {
@@ -111,13 +114,29 @@ function recordedInput(recording: string, type: Input["type"], index: number) {
       if (found && line.message.type === "control_response") continue
       if (found) break
       const matches = type === "user" ? line.message.type === "user" : line.message.request?.subtype === "interrupt"
-      if (matches && seen++ === index) found = true
+      if (matches && seen++ === index) {
+        found = true
+        prompt = line.message.uuid
+      }
       continue
     }
     if (found && line.from === "claude") replies.push(line.message)
   }
   if (!found) throw new Error(`No ${type} ${index} in ${recording}`)
-  return replies
+  return { replies, prompt }
+}
+
+// Claude Code stamps a prompt's turn with the prompt's uuid. A replayed turn is stamped for the prompt the SDK sent.
+function restamp(message: any, recorded: string | undefined, sent: string | undefined) {
+  if (recorded === undefined || sent === undefined || recorded === sent) return message
+  if (message.user_message_uuid !== recorded && !message.user_message_uuids?.includes(recorded)) return message
+  return {
+    ...message,
+    ...(message.user_message_uuid === recorded ? { user_message_uuid: sent } : {}),
+    ...(Array.isArray(message.user_message_uuids)
+      ? { user_message_uuids: message.user_message_uuids.map((uuid: string) => (uuid === recorded ? sent : uuid)) }
+      : {}),
+  }
 }
 
 export function expectTurn(input?: {
@@ -125,9 +144,11 @@ export function expectTurn(input?: {
   readonly index?: number
   readonly hold?: Promise<void>
 }): Input {
+  const recorded = recordedInput(input?.recording ?? "text", "user", input?.index ?? 0)
   return {
     type: "user",
-    replies: recordedInput(input?.recording ?? "text", "user", input?.index ?? 0),
+    replies: recorded.replies,
+    prompt: recorded.prompt,
     hold: input?.hold,
     started: Promise.withResolvers<void>(),
     done: Promise.withResolvers<void>(),
@@ -141,7 +162,7 @@ export function expectInterrupt(input?: {
 }): Input {
   return {
     type: "interrupt",
-    replies: recordedInput(input?.recording ?? "text", "interrupt", 0),
+    replies: recordedInput(input?.recording ?? "text", "interrupt", 0).replies,
     hold: input?.hold,
     beforeResult: input?.beforeResult,
     started: Promise.withResolvers<void>(),
@@ -312,7 +333,11 @@ export function make(script: readonly Step[], options?: { readonly probes?: bool
         process.stdout.write(JSON.stringify(startupResponse(message.request_id, step.reply)) + "\n")
     }
     if (step.type !== "startup") {
-      const output = step.type === "exchange" ? step.replies : replies(step, message.request_id)
+      const prompt = step.type === "exchange" ? step.input.uuid : step.prompt
+      const sent = message.type === "user" ? message.uuid : undefined
+      const output = (step.type === "exchange" ? step.replies : replies(step, message.request_id)).map((item) =>
+        restamp(item, prompt, sent),
+      )
       for (const [index, recorded] of output.entries()) {
         if (recorded.type === "result" && "beforeResult" in step && step.beforeResult)
           await Promise.race([step.beforeResult, closed])
