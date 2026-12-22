@@ -112,6 +112,15 @@ function assertion(input: Partial<Permission.AssertInput> = {}) {
   } satisfies Permission.AssertInput
 }
 
+// The service's pending requests once `count` are waiting
+function eventuallyList(service: Permission.Interface, count: number) {
+  return service.list().pipe(
+    Effect.flatMap((list) => (list.length >= count ? Effect.succeed(list) : Effect.fail("waiting" as const))),
+    Effect.retry({ times: 200 }),
+    Effect.orDie,
+  )
+}
+
 function waitForRequest(input: Partial<Permission.AssertInput> = {}) {
   return Effect.gen(function* () {
     const value = assertion(input)
@@ -961,6 +970,186 @@ describe("Permission", () => {
       const other = yield* ask("other", "msg_two")
       yield* service.reply({ requestID: first.id, reply: "reject" })
       expect((yield* service.list()).map((request) => request.id)).toEqual([other.id])
+    }),
+  )
+
+  it.effect("assert runs locate only for a request it asks, and the asked request carries the located source", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "read", resource: "allowed.ts", effect: "allow" },
+        { action: "read", resource: "denied.ts", effect: "deny" },
+      ])
+      const service = yield* Permission.Service
+      // Each call evaluates at most once, so locate adds no second pass of the evaluate hooks. A deny rule settles first.
+      let evaluated = 0
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("permission", "evaluate", () =>
+        Effect.sync(() => {
+          evaluated++
+        }),
+      )
+      let located = 0
+      const source = { type: "tool" as const, messageID: "msg_located", id: "toolu_located" }
+      const locate = Effect.sync(() => {
+        located++
+        return source
+      })
+      yield* service.assert(assertion({ id: undefined, resources: ["allowed.ts"] }), { locate })
+      expect(
+        yield* service.assert(assertion({ id: undefined, resources: ["denied.ts"] }), { locate }).pipe(Effect.flip),
+      ).toBeInstanceOf(Permission.BlockedError)
+      expect(located).toBe(0)
+      expect(evaluated).toBe(1)
+      // A source the caller already has is kept, and locate is not run for it.
+      const named = { type: "tool" as const, messageID: "msg_named", id: "call_named" }
+      const kept = yield* service
+        .assert(assertion({ id: undefined, resources: ["a.ts"], source: named }), { locate })
+        .pipe(Effect.forkScoped)
+      const asked = yield* service
+        .assert(assertion({ id: undefined, resources: ["b.ts"] }), { locate })
+        .pipe(Effect.forkScoped)
+      const pending = yield* eventuallyList(service, 2)
+      expect(located).toBe(1)
+      expect(evaluated).toBe(3)
+      expect(pending.find((request) => request.resources[0] === "a.ts")?.source).toEqual(named)
+      expect(pending.find((request) => request.resources[0] === "b.ts")?.source).toEqual(source)
+      // Without a located source the request asks as before.
+      const nothing = yield* service
+        .assert(assertion({ id: undefined, resources: ["c.ts"] }), { locate: Effect.succeed(undefined) })
+        .pipe(Effect.forkScoped)
+      const all = yield* eventuallyList(service, 3)
+      expect(all.find((request) => request.resources[0] === "c.ts")?.source).toBeUndefined()
+      yield* Fiber.interrupt(kept)
+      yield* Fiber.interrupt(asked)
+      yield* Fiber.interrupt(nothing)
+    }),
+  )
+
+  it.effect("an always reply saved while assert looks up its source settles that request", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const looking = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const locate = Effect.gen(function* () {
+        yield* Deferred.succeed(looking, undefined)
+        yield* Deferred.await(release)
+        return { type: "tool" as const, messageID: "msg_late", id: "toolu_late" }
+      })
+      const late = yield* service
+        .assert(assertion({ id: undefined, resources: [".env"] }), { locate })
+        .pipe(Effect.exit, Effect.forkScoped)
+      yield* Deferred.await(looking)
+      const first = yield* service.ask(
+        assertion({ id: Permission.ID.create("per_first"), resources: [".env"], save: ["*"] }),
+      )
+      yield* service.reply({ requestID: first.id, reply: "always" })
+      yield* Deferred.succeed(release, undefined)
+      expect((yield* Fiber.join(late))._tag).toBe("Success")
+      expect(yield* service.list()).toEqual([])
+    }),
+  )
+
+  it.effect("rejecting one native approval rejects its message's others and leaves a later message's pending", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const native = (call: string, messageID: string) =>
+        service
+          .assert(assertion({ id: undefined, action: "shell", resources: [`ls ${call}`] }), {
+            locate: Effect.succeed({ type: "tool", messageID, id: `toolu_${call}` }),
+          })
+          .pipe(Effect.exit, Effect.forkScoped)
+      const first = yield* native("first", "msg_one")
+      const sibling = yield* native("sibling", "msg_one")
+      const later = yield* native("later", "msg_two")
+      const pending = yield* eventuallyList(service, 3)
+      const ask = pending.find((request) => request.source?.id === "toolu_first")!
+      yield* service.reply({ requestID: ask.id, reply: "reject" })
+      expect((yield* Fiber.join(first))._tag).toBe("Failure")
+      expect((yield* Fiber.join(sibling))._tag).toBe("Failure")
+      expect((yield* service.list()).map((request) => request.source?.id)).toEqual(["toolu_later"])
+      yield* Fiber.interrupt(later)
+    }),
+  )
+
+  it.effect("a reject replied while assert looks up its source settles that request when it is in the batch", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const late = (messageID: string | undefined) =>
+        Effect.gen(function* () {
+          const looking = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const locate = Effect.gen(function* () {
+            yield* Deferred.succeed(looking, undefined)
+            yield* Deferred.await(release)
+            return messageID === undefined ? undefined : { type: "tool" as const, messageID, id: `toolu_${messageID}` }
+          })
+          const fiber = yield* service
+            .assert(assertion({ id: undefined, action: "shell", resources: ["ls"] }), { locate })
+            .pipe(Effect.exit, Effect.forkScoped)
+          yield* Deferred.await(looking)
+          return { fiber, release: Deferred.succeed(release, undefined) }
+        })
+      const reject = (call: string, messageID: string, message?: string) =>
+        Effect.gen(function* () {
+          const asked = yield* service.ask(
+            assertion({
+              id: Permission.ID.create(`per_${call}`),
+              source: { type: "tool", messageID, id: `toolu_${call}` },
+            }),
+          )
+          yield* service.reply({ requestID: asked.id, reply: "reject", message })
+        })
+
+      // The same message's reject, with feedback, settles the late request with that feedback.
+      const same = yield* late("msg_one")
+      yield* reject("first", "msg_one", "use rg")
+      yield* same.release
+      const corrected = yield* Fiber.join(same.fiber)
+      expect(corrected._tag).toBe("Failure")
+      if (corrected._tag === "Failure")
+        expect(Cause.squash(corrected.cause)).toMatchObject({ _tag: "Permission.CorrectedError", feedback: "use rg" })
+      expect(yield* service.list()).toEqual([])
+
+      // A lookup that finds nothing cannot tell its message, so its session's reject settles it as before lookups.
+      const unlinked = yield* late(undefined)
+      yield* reject("second", "msg_two")
+      yield* unlinked.release
+      const declined = yield* Fiber.join(unlinked.fiber)
+      expect(declined._tag).toBe("Failure")
+      if (declined._tag === "Failure") expect(Cause.squash(declined.cause)).toBeInstanceOf(Permission.DeclinedError)
+      expect(yield* service.list()).toEqual([])
+
+      // Another message's reject leaves the late request to ask.
+      const other = yield* late("msg_four")
+      yield* reject("third", "msg_three")
+      yield* other.release
+      const asked = yield* eventuallyList(service, 1)
+      expect(asked[0]?.source?.messageID).toBe("msg_four")
+      yield* Fiber.interrupt(other.fiber)
+    }),
+  )
+
+  it.effect("rejecting a linked approval also rejects its session's approval whose lookup found nothing", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const native = (call: string, source?: Permission.Source) =>
+        service
+          .assert(assertion({ id: undefined, action: "shell", resources: [`ls ${call}`] }), {
+            locate: Effect.succeed(source),
+          })
+          .pipe(Effect.exit, Effect.forkScoped)
+      const linked = yield* native("linked", { type: "tool", messageID: "msg_one", id: "toolu_linked" })
+      const unlinked = yield* native("unlinked")
+      const pending = yield* eventuallyList(service, 2)
+      const ask = pending.find((request) => request.source?.id === "toolu_linked")!
+      yield* service.reply({ requestID: ask.id, reply: "reject" })
+      expect((yield* Fiber.join(linked))._tag).toBe("Failure")
+      expect((yield* Fiber.join(unlinked))._tag).toBe("Failure")
+      expect(yield* service.list()).toEqual([])
     }),
   )
 

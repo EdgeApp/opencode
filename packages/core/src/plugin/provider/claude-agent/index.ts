@@ -10,8 +10,10 @@ import { ClaudeInstructions } from "./instructions.js"
 import { ClaudeIntegration } from "./integration.js"
 import { ClaudeProvider } from "./provider.js"
 import { ClaudeSessionHooks } from "./session.js"
+import { CallLink } from "./tools/call-link.js"
 import { NativePermission } from "./tools/native-permission.js"
 import { ClaudeWebSearchProvider } from "./websearch.js"
+import { Database } from "../../../database/database.js"
 import { Environment } from "../../../environment/index.js"
 import { Form } from "../../../form.js"
 import { LocationLifecycle } from "../../../location-lifecycle.js"
@@ -42,6 +44,8 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
       const forms = yield* Form.Service
       // A prompt Claude Code raised is settled only by an "always" saved through OpenCode's prompt, not agent defaults.
       const saved = yield* PermissionSaved.Service
+      // Links Claude's questions and approvals to the message holding their call, as OpenCode's own tools link theirs.
+      const database = yield* Database.Service
       yield* ctx.permission.hook(
         "evaluate",
         NativePermission.evaluate(
@@ -62,7 +66,11 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
         storage: ctx.storage,
         directory: ctx.location.directory,
         retain: Option.getOrUndefined(Option.map(lifecycle, (service) => service.retain)),
-        ask: { assert: ctx.permission.assert, forms },
+        ask: {
+          assert: ctx.permission.assert,
+          forms,
+          link: (sessionID, callID) => CallLink.locate(database.db, sessionID, callID),
+        },
         session: {
           compact: (sessionID) => ctx.session.compact({ sessionID: Session.ID.make(sessionID) }),
           synthetic: (notice) => ctx.session.synthetic({ ...notice, sessionID: Session.ID.make(notice.sessionID) }),

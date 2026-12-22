@@ -83,10 +83,17 @@ export const ask = (
       Effect.catch((error) => Effect.succeed(error.message)),
     )
     if (denied !== undefined) return { behavior: "deny", message: denied } satisfies PermissionResult
+    // Every question is shown, so it links to the message holding its call. A subagent's call never reaches the stream.
+    const link = options.agentID === undefined && bridge.link ? yield* bridge.link(options.toolUseID) : undefined
     const state = yield* bridge.forms.ask({
       sessionID,
       title: "Questions",
-      metadata: { kind: "question", source: Provider.ID.claudeAgent, toolUseID: options.toolUseID },
+      metadata: {
+        kind: "question",
+        source: Provider.ID.claudeAgent,
+        toolUseID: options.toolUseID,
+        ...(link && { tool: { messageID: link.messageID, id: link.id } }),
+      },
       fields: [field(first, 0), ...rest.map((question, index) => field(question, index + 1))],
     })
     if (state.status === "answered")
