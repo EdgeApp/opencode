@@ -11,13 +11,17 @@ import {
   toolSucceeded,
 } from "./wire-fixture"
 
-const questions = (sessionID: string, id = "frm_question") =>
+const questions = (
+  sessionID: string,
+  id = "frm_question",
+  metadata: Record<string, unknown> = { kind: "question", tool: { messageID: "msg_tools", id: "call_question" } },
+) =>
   ephemeralEvent("form.created", {
     form: {
       id,
       sessionID,
       title: "Questions",
-      metadata: { kind: "question", tool: { messageID: "msg_tools", id: "call_question" } },
+      metadata,
       fields: [
         {
           key: "q0",
@@ -145,6 +149,32 @@ describe("acp elicitation over the wire", () => {
     ])
     expect(acp.server.cancelledForms).toEqual([])
     expect(acp.updates.some((item) => item.update.sessionUpdate === "agent_message_chunk")).toBe(true)
+  })
+
+  test("attaches a native Claude question to the tool call its link names", async () => {
+    await using acp = await startSession({
+      capabilities: { elicitation: true },
+      onPrompt: ({ sessionID, id }) => [
+        delivered(sessionID, id),
+        toolStarted(sessionID, "toolu_ask", "question"),
+        // Claude Code's own AskUserQuestion, linked to its call as OpenCode's question tool links its own
+        questions(sessionID, "frm_native", {
+          kind: "question",
+          source: "claude-agent",
+          toolUseID: "toolu_ask",
+          tool: { messageID: "msg_native", id: "toolu_ask" },
+        }),
+      ],
+      elicitation: () => accept({ q0: "Bun", q1: ["Fast"] }),
+      onFormReply: ({ sessionID, formID }) => [
+        ephemeralEvent("form.replied", { sessionID, id: formID, answer: {} }),
+        toolSucceeded(sessionID, "toolu_ask", {}, "answered"),
+        succeeded(sessionID),
+      ],
+    })
+
+    expect((await acp.prompt(acp.sessionId, "hello")).stopReason).toBe("end_turn")
+    expect(acp.elicitations).toMatchObject([{ mode: "form", sessionId: acp.sessionId, toolCallId: "toolu_ask" }])
   })
 
   test("cancels the form when the client declines, cancels, fails, or sends a wrong value type", async () => {

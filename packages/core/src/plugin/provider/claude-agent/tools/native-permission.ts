@@ -10,6 +10,7 @@ import { ClaudeNative } from "@opencode/util/claude-native"
 import { Cause, Effect, Exit, Option } from "effect"
 import type { Form } from "../../../../form.js"
 import { Permission } from "../../../../permission.js"
+import type { CallLink } from "./call-link.js"
 import { NativeQuestion } from "./native-question.js"
 
 export const REJECTED = "The user rejected this tool call"
@@ -37,6 +38,8 @@ export interface Bridge {
   readonly directory: string
   readonly assert: Context["permission"]["assert"]
   readonly forms: Pick<Form.Interface, "ask">
+  // The OpenCode message and tool call holding Claude's call, so clients can find the message a request belongs to
+  readonly link?: (callID: string) => Effect.Effect<CallLink.Link | undefined>
   // Runs an ask; the signal is Claude Code's, which fires when it no longer needs the answer.
   readonly run: <A>(effect: Effect.Effect<A>, signal: AbortSignal) => Promise<A>
 }
@@ -93,18 +96,34 @@ export const request = (bridge: Bridge, toolName: string, input: Record<string, 
   const described = describe(bridge.directory, toolName, input)
   const claude = { tool: toolName, input, suggestions: options.suggestions }
   return answer(
-    bridge.assert({
-      sessionID: Session.ID.make(bridge.sessionID),
-      action: described.action,
-      resources: described.resources,
-      save: described.save,
-      // The dock shows an unmapped tool's top-level input as argument lines, as for MCP calls.
-      metadata: described.mapped ? { [Provider.ID.claudeAgent]: claude } : { [Provider.ID.claudeAgent]: claude, input },
-    }),
+    bridge.assert(
+      {
+        sessionID: Session.ID.make(bridge.sessionID),
+        action: described.action,
+        resources: described.resources,
+        save: described.save,
+        // The dock shows an unmapped tool's top-level input as argument lines, as for MCP calls.
+        metadata: described.mapped
+          ? { [Provider.ID.claudeAgent]: claude }
+          : { [Provider.ID.claudeAgent]: claude, input },
+      },
+      locate(bridge, options),
+    ),
     toolName,
     input,
     options,
   )
+}
+
+// Only a request the user sees looks up its call's message. A subagent's calls never reach OpenCode's stream.
+function locate(bridge: Bridge, options: Options): Permission.AssertOptions | undefined {
+  const link = bridge.link
+  if (!link || options.agentID !== undefined) return undefined
+  return {
+    locate: link(options.toolUseID).pipe(
+      Effect.map((found) => found && { type: "tool" as const, messageID: found.messageID, id: found.id }),
+    ),
+  }
 }
 
 // Allowed: Claude runs the call as it asked. Feedback or a deny rule: Claude goes on with the reason. A plain rejection

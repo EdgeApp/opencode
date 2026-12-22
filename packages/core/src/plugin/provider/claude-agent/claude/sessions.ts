@@ -25,6 +25,7 @@ import { Fingerprint } from "../sync/fingerprint.js"
 import { SyncDecision } from "../sync/decide.js"
 import { CatchUp } from "../sync/catch-up.js"
 import { ConvertToClaudeMessage } from "../language-model/convert-to-claude-message.js"
+import type { CallLink } from "../tools/call-link.js"
 import type { NativePermission } from "../tools/native-permission.js"
 import { PendingTools } from "../tools/pending.js"
 import { ToolNames } from "../tools/names.js"
@@ -264,7 +265,10 @@ export interface AttachInput {
   // Keeps the location loaded while it has a live native process, as an open terminal does.
   readonly retain?: Effect.Effect<void, never, Scope.Scope>
   // OpenCode's permission check and form service, which native chats ask Claude Code's prompts and questions with
-  readonly ask?: Pick<NativePermission.Bridge, "assert" | "forms">
+  readonly ask?: Pick<NativePermission.Bridge, "assert" | "forms"> & {
+    // The OpenCode message and tool call holding a call Claude asks about in the session
+    readonly link?: (sessionID: string, callID: string) => Effect.Effect<CallLink.Link | undefined>
+  }
   // OpenCode's session operations: recording a compaction Claude made on its own, and admitting a turn Claude started
   readonly session?: {
     readonly compact: (sessionID: string) => Effect.Effect<unknown, unknown>
@@ -410,16 +414,20 @@ export function registry() {
     const ask = input.ask
     // The callback lives as long as the Claude process, so it outlasts the request that started it, and the plugin load
     // too: each ask reads the permission and form services of the load serving the location then.
-    const bridge = (request: Request): NativePermission.Bridge | undefined =>
-      request.native && request.sessionID && ask
+    const bridge = ({ native, sessionID }: Request): NativePermission.Bridge | undefined =>
+      native && sessionID && ask
         ? {
-            sessionID: request.sessionID,
+            sessionID,
             directory: input.directory,
             get assert() {
               return (serving().input.ask ?? ask).assert
             },
             get forms() {
               return (serving().input.ask ?? ask).forms
+            },
+            link: (callID) => {
+              const link = (serving().input.ask ?? ask).link
+              return link ? link(sessionID, callID) : Effect.succeed(undefined)
             },
             run: (effect, signal) => Effect.runPromiseWith(serving().context)(effect, { signal }),
           }

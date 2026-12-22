@@ -498,8 +498,8 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
           ),
         ),
       // Plain rejections stay defects, as for built-in tools, so they end the step.
-      assert: (input) =>
-        permission.assert(input).pipe(
+      assert: (input, options) =>
+        permission.assert(input, options).pipe(
           Effect.catchTags({
             "Permission.BlockedError": (error) => Effect.fail(new Tool.Error({ message: error.message, error })),
             "Permission.CorrectedError": (error) => Effect.fail(new Tool.Error({ message: error.feedback, error })),
