@@ -2,11 +2,12 @@ export * as ClaudeProvider from "./provider.js"
 
 import type { AccountInfo } from "@anthropic-ai/claude-agent-sdk"
 import type { Context } from "@opencode/plugin/effect/plugin"
-import { Effect, Option, Schema, Stream } from "effect"
+import { Cause, Effect, Fiber, Option, Schema, Semaphore, Stream, SubscriptionRef } from "effect"
+import { Integration } from "../../../integration.js"
 import { Model } from "../../../model.js"
 import { Provider } from "../../../provider.js"
 import type { ClaudeIO } from "./claude/io.js"
-import type { ClaudeProbe } from "./claude/probe.js"
+import { ClaudeProbe } from "./claude/probe.js"
 import { ClaudeQueryOptions } from "./claude/query-options.js"
 import type { ClaudeStatus } from "./claude/status.js"
 
@@ -73,8 +74,11 @@ export const register = Effect.fn("ClaudeProvider.register")(function* (
   })
 
   const checked = new Set<string>()
-  yield* status.updates.pipe(
-    Stream.runForEach((state) =>
+  const scope = yield* Effect.scope
+  const lock = yield* Semaphore.make(1)
+  // Serialized: the startup connection applies its check's result too, before the provider becomes available.
+  const update = (state: Stream.Success<typeof status.updates>) =>
+    lock.withPermit(
       Effect.gen(function* () {
         // Another project folder may have saved IDs since this one loaded
         const stored = Schema.decodeUnknownOption(Catalog)(yield* ctx.storage.get(CATALOG_KEY))
@@ -101,21 +105,106 @@ export const register = Effect.fn("ClaudeProvider.register")(function* (
         )
         if (state.type === "ready" && state.fromChat && unknown.length > 0) {
           for (const model of unknown) checked.add(model.id)
-          yield* status.refresh().pipe(Effect.forkScoped)
+          yield* status.refresh().pipe(Effect.forkIn(scope))
         }
         if (JSON.stringify(next) === JSON.stringify(current.catalog)) return
         current.catalog = next
         yield* ctx.storage.set(CATALOG_KEY, current.catalog)
         yield* ctx.provider.reload()
       }),
-    ),
-    Effect.forkScoped,
-  )
+    )
+  yield* status.updates.pipe(Stream.runForEach(update), Effect.forkScoped)
 
   // Without a saved list there is no model to pick, so the first message that would fill it can never be sent.
   if (current.catalog.models.length === 0 && (yield* ctx.integration.connection.active(ID))) {
     yield* status.refresh().pipe(Effect.forkScoped)
   }
+  return { update }
+})
+
+// Each location loads the plugin, while the connections are the server's, so locations loading together connect once.
+const startLock = Semaphore.makeUnsafe(1)
+// A check that cannot run Claude Code (it times out under load, or `claude` is missing mid-update), or cannot save what
+// it found, is tried again on the next event or step, up to this many times.
+const START_CHECKS = 3
+
+// A server configured for the native harness, as `claude accounts install` sets one up, has no one to connect it by
+// hand. With no connection it checks Claude Code once its settings say native and connects through `methodID`, as
+// connecting by hand does, when Claude Code reports a login. A logged-out account stays unconnected.
+export const connectOnStart = Effect.fn("ClaudeProvider.connectOnStart")(function* (
+  ctx: Context,
+  status: ClaudeStatus.Interface,
+  methodID: string,
+  catalog: { readonly update: (state: Stream.Success<typeof status.updates>) => Effect.Effect<void> },
+) {
+  const scope = yield* Effect.scope
+  const checked = { done: false, settled: false, failures: 0 }
+  const failed = () => {
+    checked.failures++
+    checked.done = checked.failures >= START_CHECKS
+  }
+  const native = Effect.map(
+    ctx.provider.get({ providerID: ID }).pipe(Effect.option),
+    (provider) => Option.isSome(provider) && provider.value.data.settings?.harness === "native",
+  )
+  const check = startLock.withPermit(
+    Effect.gen(function* () {
+      if (checked.done) return
+      if (!(yield* native)) return
+      // Another location may have connected while this one waited for the permit.
+      if (yield* ctx.integration.connection.active(ID)) {
+        checked.done = true
+        return
+      }
+      yield* status.refresh()
+      const state = yield* SubscriptionRef.get(status.state)
+      if (state.type !== "ready") return failed()
+      if (!ClaudeProbe.isLoggedIn(state.probe.account) || (yield* ctx.integration.connection.active(ID))) {
+        checked.done = true
+        return
+      }
+      // The models are listed before the connection makes the provider available, so a step waiting below finds them.
+      yield* catalog.update(state)
+      yield* ctx.integration.connect.external({
+        integrationID: Integration.ID.make(ID),
+        methodID: Integration.MethodID.make(methodID),
+      })
+      checked.done = true
+    }).pipe(
+      // A check that could not save the models or connect is tried again like one that could not run Claude Code, and
+      // the subscription below keeps running.
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause)
+          : Effect.logWarning("connecting Claude on start failed", { cause }).pipe(Effect.andThen(Effect.sync(failed))),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          checked.settled = checked.done
+        }),
+      ),
+    ),
+  )
+  // The config's settings arrive after this plugin registers, with a provider update.
+  yield* ctx.event.subscribe({ types: ["config.updated", "provider.updated"] }).pipe(
+    Stream.runForEach(() => check),
+    Effect.forkScoped({ startImmediately: true }),
+  )
+  yield* check.pipe(Effect.forkScoped)
+  // The first prompt to a location can arrive while its check runs, or before the settings that start it. A step on a
+  // Claude model, or on none yet, waits for the check, bounded by its probe's timeouts, rather than find no model. The
+  // check runs in the plugin's scope, so a step stopped meanwhile leaves it to finish. A check that could not run
+  // Claude Code leaves the model unavailable, and the next step checks again until the checks run out.
+  yield* ctx.session.hook("experimental.step", (event) =>
+    Effect.gen(function* () {
+      if (checked.settled || !(yield* native)) return
+      // A session with no model, as a fresh service's first one is, may pick a Claude model once the check connects.
+      const session = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(Effect.option)
+      const model = Option.getOrUndefined(session)?.model
+      if (model !== undefined && model.providerID !== ID) return
+      yield* check.pipe(Effect.forkIn(scope), Effect.flatMap(Fiber.await))
+    }),
+  )
 })
 
 export const connection = Effect.fn("ClaudeProvider.connection")(function* (ctx: Context) {
