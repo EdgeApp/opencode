@@ -8,6 +8,10 @@
 # Environment:
 #   OPENCODE_RUNE_VERSION        (stamped into apps/desktop/Cargo.toml first)
 #   OPENCODE_RUNE_BUILD_CHANNEL  (compiled in; `opencode-desktop --version` prints both)
+#   OPENCODE_RUNE_DISABLE_UPDATER (1 compiles self-update off: the app never checks, downloads or
+#                                 offers updates, and Check for Updates shows the disabled view; for
+#                                 builds whose new versions come from rebuilding the source. Unset or
+#                                 0 builds the updater as usual.)
 #   OPENCODE_RUNE_APP_NAME       (default: "OpenCode" on stable, "OpenCode Dev" on dev/other)
 #   OPENCODE_RUNE_EXECUTABLE     (default: "OpenCode" on stable, "OpenCode Dev" on dev, "opencode-desktop" on other)
 #   OPENCODE_RUNE_SQUIRREL_BRIDGE (1 bundles the minimal Squirrel.framework ShipIt relaunch shim for
@@ -59,6 +63,12 @@ set -euo pipefail
 OUT=${1:?usage: build-app.sh OUT}
 : "${OPENCODE_RUNE_VERSION:?Set OPENCODE_RUNE_VERSION}"
 : "${OPENCODE_RUNE_BUILD_CHANNEL:?Set OPENCODE_RUNE_BUILD_CHANNEL}"
+case "${OPENCODE_RUNE_DISABLE_UPDATER:-}" in
+  ''|0) unset OPENCODE_RUNE_DISABLE_UPDATER ;;
+  1) export OPENCODE_RUNE_DISABLE_UPDATER ;;
+  *) echo "OPENCODE_RUNE_DISABLE_UPDATER must be 1, 0 or unset (got '$OPENCODE_RUNE_DISABLE_UPDATER')" >&2; exit 1 ;;
+esac
+echo "updater: $([ "${OPENCODE_RUNE_DISABLE_UPDATER:-}" = 1 ] && echo 'compiled off (OPENCODE_RUNE_DISABLE_UPDATER=1)' || echo on)" >&2
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 # Match official OpenCode channel identities, executables, and icons (packages/desktop/src/main/identity.ts).
 # Squirrel.Mac renames the installed bundle to <CFBundleExecutable>.app on update, so packaged stable/dev
