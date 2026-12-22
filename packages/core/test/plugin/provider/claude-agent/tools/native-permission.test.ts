@@ -3,6 +3,7 @@ import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { PermissionResult, PermissionUpdate, SDKMessage } from "@anthropic-ai/claude-agent-sdk"
 import type { Form } from "@opencode/core/form"
 import { ConvertClaudeStream } from "@opencode/core/plugin/provider/claude-agent/language-model/convert-claude-stream"
+import { CallLink } from "@opencode/core/plugin/provider/claude-agent/tools/call-link"
 import { NativePermission } from "@opencode/core/plugin/provider/claude-agent/tools/native-permission"
 import { NativeQuestion } from "@opencode/core/plugin/provider/claude-agent/tools/native-question"
 import { AIError } from "@opencode/ai/effect"
@@ -10,21 +11,31 @@ import { Tool } from "@opencode/schema/tool"
 import { Effect } from "effect"
 
 type AssertInput = Parameters<NativePermission.Bridge["assert"]>[0]
+type AssertOptions = Parameters<NativePermission.Bridge["assert"]>[1]
 
 const suggestions: PermissionUpdate[] = [
   { type: "addRules", rules: [{ toolName: "Write" }], behavior: "allow", destination: "session" },
 ]
 
 // A bridge whose permission check answers with `outcome` and whose form answers with `form`, recording both.
-function fake(input: { outcome?: Effect.Effect<void, Tool.Error>; form?: Form.TerminalState } = {}) {
+function fake(
+  input: {
+    outcome?: Effect.Effect<void, Tool.Error>
+    form?: Form.TerminalState
+    link?: NativePermission.Bridge["link"]
+  } = {},
+) {
   const asserted: AssertInput[] = []
+  const located: Array<AssertOptions | undefined> = []
   const forms: Form.CreateInput[] = []
   const bridge: NativePermission.Bridge = {
     sessionID: "ses_native",
     directory: "/tmp/project",
-    assert: (request) =>
+    link: input.link,
+    assert: (request, assertOptions) =>
       Effect.suspend(() => {
         asserted.push(request)
+        located.push(assertOptions)
         return input.outcome ?? Effect.void
       }),
     forms: {
@@ -36,7 +47,7 @@ function fake(input: { outcome?: Effect.Effect<void, Tool.Error>; form?: Form.Te
     },
     run: (effect, signal) => Effect.runPromise(effect, { signal }),
   }
-  return { bridge, asserted, forms, canUseTool: NativePermission.canUseTool(bridge) }
+  return { bridge, asserted, located, forms, canUseTool: NativePermission.canUseTool(bridge) }
 }
 
 const options = (toolUseID = "toolu_1") => ({
@@ -213,6 +224,70 @@ const QUESTIONS = [
   },
   { question: "Anything else?", header: "Notes", options: [] },
 ]
+
+// A link lookup that counts its runs and finds `found`
+function counting(found?: CallLink.Link) {
+  const calls: string[] = []
+  const link = (callID: string) =>
+    Effect.sync(() => {
+      calls.push(callID)
+      return found
+    })
+  return { calls, link }
+}
+
+// A database whose every read fails, as a broken or closed SQLite file would
+const brokenDatabase = {
+  select: () => {
+    throw new Error("disk I/O error")
+  },
+} as never
+
+describe("native approvals carry their tool link", () => {
+  test("a top-level approval asks with a lazy source for the message holding Claude's call", async () => {
+    const lookup = counting({ messageID: "msg_bash", id: "toolu_bash" })
+    const test = fake({ link: lookup.link })
+    expect(await test.canUseTool("Bash", { command: "ls" }, options("toolu_bash"))).toEqual({
+      behavior: "allow",
+      updatedInput: { command: "ls" },
+    })
+    // The input is built as before, with no source; the permission service runs `locate` only when it asks.
+    expect(test.asserted[0]!.source).toBeUndefined()
+    expect(test.asserted[0]!.metadata).toEqual({
+      "claude-agent": { tool: "Bash", input: { command: "ls" }, suggestions },
+    })
+    expect(lookup.calls).toEqual([])
+    const locate = test.located[0]?.locate
+    expect(locate).toBeDefined()
+    expect(await Effect.runPromise(locate!)).toEqual({ type: "tool", messageID: "msg_bash", id: "toolu_bash" })
+    expect(lookup.calls).toEqual(["toolu_bash"])
+  })
+
+  test("without a part, or after a database failure, the approval asks with no source", async () => {
+    const missing = fake({ link: counting().link })
+    await missing.canUseTool("Bash", { command: "ls" }, options())
+    expect(await Effect.runPromise(missing.located[0]!.locate!)).toBeUndefined()
+
+    const broken = fake({ link: (callID) => CallLink.locate(brokenDatabase, "ses_native", callID) })
+    expect(await broken.canUseTool("Bash", { command: "ls" }, options())).toEqual({
+      behavior: "allow",
+      updatedInput: { command: "ls" },
+    })
+    expect(await Effect.runPromise(broken.located[0]!.locate!)).toBeUndefined()
+  })
+
+  test("a subagent's approval, or a bridge with no lookup, asks with no locate", async () => {
+    const lookup = counting({ messageID: "msg_x", id: "toolu_x" })
+    const subagent = fake({ link: lookup.link })
+    await subagent.canUseTool("Bash", { command: "ls" }, { ...options(), agentID: "agent_1" })
+    expect(subagent.located).toEqual([undefined])
+    expect(lookup.calls).toEqual([])
+
+    const unlinked = fake()
+    await unlinked.canUseTool("Bash", { command: "ls" }, options())
+    expect(unlinked.located).toEqual([undefined])
+  })
+})
 
 describe("native questions", () => {
   test("AskUserQuestion checks the question permission, then asks one form field per question", async () => {

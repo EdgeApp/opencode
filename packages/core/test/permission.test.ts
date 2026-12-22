@@ -112,6 +112,15 @@ function assertion(input: Partial<Permission.AssertInput> = {}) {
   } satisfies Permission.AssertInput
 }
 
+// The service's pending requests once `count` are waiting
+function eventuallyList(service: Permission.Interface, count: number) {
+  return service.list().pipe(
+    Effect.flatMap((list) => (list.length >= count ? Effect.succeed(list) : Effect.fail("waiting" as const))),
+    Effect.retry({ times: 200 }),
+    Effect.orDie,
+  )
+}
+
 function waitForRequest(input: Partial<Permission.AssertInput> = {}) {
   return Effect.gen(function* () {
     const value = assertion(input)
@@ -961,6 +970,80 @@ describe("Permission", () => {
       const other = yield* ask("other", "msg_two")
       yield* service.reply({ requestID: first.id, reply: "reject" })
       expect((yield* service.list()).map((request) => request.id)).toEqual([other.id])
+    }),
+  )
+
+  it.effect("assert runs locate only for a request it asks, and the asked request carries the located source", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "read", resource: "allowed.ts", effect: "allow" },
+        { action: "read", resource: "denied.ts", effect: "deny" },
+      ])
+      const service = yield* Permission.Service
+      // Each call evaluates at most once, so locate adds no second pass of the evaluate hooks. A deny rule settles first.
+      let evaluated = 0
+      yield* (yield* PluginHooks.Service).register("permission", "evaluate", () =>
+        Effect.sync(() => {
+          evaluated++
+        }),
+      )
+      let located = 0
+      const source = { type: "tool" as const, messageID: "msg_located", id: "toolu_located" }
+      const locate = Effect.sync(() => {
+        located++
+        return source
+      })
+      yield* service.assert(assertion({ id: undefined, resources: ["allowed.ts"] }), { locate })
+      expect(
+        yield* service.assert(assertion({ id: undefined, resources: ["denied.ts"] }), { locate }).pipe(Effect.flip),
+      ).toBeInstanceOf(Permission.BlockedError)
+      expect(located).toBe(0)
+      expect(evaluated).toBe(1)
+      // A source the caller already has is kept, and locate is not run for it.
+      const named = { type: "tool" as const, messageID: "msg_named", id: "call_named" }
+      const kept = yield* service
+        .assert(assertion({ id: undefined, resources: ["a.ts"], source: named }), { locate })
+        .pipe(Effect.forkScoped)
+      const asked = yield* service
+        .assert(assertion({ id: undefined, resources: ["b.ts"] }), { locate })
+        .pipe(Effect.forkScoped)
+      const pending = yield* eventuallyList(service, 2)
+      expect(located).toBe(1)
+      expect(evaluated).toBe(3)
+      expect(pending.find((request) => request.resources[0] === "a.ts")?.source).toEqual(named)
+      expect(pending.find((request) => request.resources[0] === "b.ts")?.source).toEqual(source)
+      // Without a located source the request asks as before.
+      const nothing = yield* service
+        .assert(assertion({ id: undefined, resources: ["c.ts"] }), { locate: Effect.succeed(undefined) })
+        .pipe(Effect.forkScoped)
+      const all = yield* eventuallyList(service, 3)
+      expect(all.find((request) => request.resources[0] === "c.ts")?.source).toBeUndefined()
+      yield* Fiber.interrupt(kept)
+      yield* Fiber.interrupt(asked)
+      yield* Fiber.interrupt(nothing)
+    }),
+  )
+
+  it.effect("rejecting one native approval rejects its message's others and leaves a later message's pending", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const native = (call: string, messageID: string) =>
+        service
+          .assert(assertion({ id: undefined, action: "shell", resources: [`ls ${call}`] }), {
+            locate: Effect.succeed({ type: "tool", messageID, id: `toolu_${call}` }),
+          })
+          .pipe(Effect.exit, Effect.forkScoped)
+      const first = yield* native("first", "msg_one")
+      const sibling = yield* native("sibling", "msg_one")
+      const later = yield* native("later", "msg_two")
+      const pending = yield* eventuallyList(service, 3)
+      const ask = pending.find((request) => request.source?.id === "toolu_first")!
+      yield* service.reply({ requestID: ask.id, reply: "reject" })
+      expect((yield* Fiber.join(first))._tag).toBe("Failure")
+      expect((yield* Fiber.join(sibling))._tag).toBe("Failure")
+      expect((yield* service.list()).map((request) => request.source?.id)).toEqual(["toolu_later"])
+      yield* Fiber.interrupt(later)
     }),
   )
 

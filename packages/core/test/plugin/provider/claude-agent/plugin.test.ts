@@ -20,11 +20,13 @@ import { Config } from "@opencode/core/config"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
 import { Environment } from "@opencode/core/environment/index"
+import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
 import { KV } from "@opencode/core/kv"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { Money } from "@opencode/schema/money"
+import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginHost } from "@opencode/core/plugin/host"
@@ -33,8 +35,9 @@ import { Provider } from "@opencode/core/provider"
 import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { describe, expect } from "bun:test"
-import { Effect, Fiber, Option } from "effect"
+import { DateTime, Effect, Fiber, Option, Schema } from "effect"
 import os from "node:os"
 import path from "node:path"
 import { FakeClaude } from "./lib/fake-claude"
@@ -42,7 +45,8 @@ import { FakeIO } from "./lib/fake-io"
 import { TestSessions } from "./lib/sessions"
 import { eventually } from "../../../lib/eventually"
 import { testEffect } from "../../../lib/effect"
-import { PluginTestLayer } from "../../fixture"
+import { makePluginTestLayer, PluginTestLayer } from "../../fixture"
+import { permissionLayer } from "../../../lib/permission"
 
 const it = testEffect(PluginTestLayer)
 const integrationID = Integration.ID.make(ClaudeProvider.ID)
@@ -1302,6 +1306,152 @@ describe("ClaudeAgentPlugin provider config", () => {
       expect(env.ANTHROPIC_BASE_URL).toBe("https://from-shell.example")
       expect(env.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined()
       expect(env.CLAUDE_CODE_EXTRA_BODY).toBeUndefined()
+      claude.check()
+    }),
+  )
+})
+
+// Native approvals ask through this stand-in for OpenCode's permission service. Like the real service on an ask, it
+// runs `locate` and records the source the request would carry. Which calls ask is permission.test.ts's to check.
+const asked: Array<{ readonly input: Permission.AssertInput; readonly source?: Permission.Source }> = []
+const linked = testEffect(
+  makePluginTestLayer(
+    permissionLayer({
+      assert: (input, options) =>
+        Effect.gen(function* () {
+          asked.push({ input, source: options?.locate ? yield* options.locate : undefined })
+        }),
+    }),
+  ),
+)
+
+describe("ClaudeAgentPlugin native links", () => {
+  const encodeMessage = Schema.encodeSync(SessionMessage.Info)
+  const encodePart = Schema.encodeSync(SessionMessage.AssistantContent)
+
+  // The assistant message OpenCode's stream writes for Claude's call, with the call's tool part in its own row
+  const writeToolPart = Effect.fn(function* (sessionID: Session.ID, messageID: string, callID: string) {
+    const db = (yield* Database.Service).db
+    const created = Date.now()
+    const { id, type, ...data } = encodeMessage(
+      SessionMessage.Assistant.make({
+        id: SessionMessage.ID.make(messageID),
+        type: "assistant",
+        agent: Agent.ID.make("build"),
+        model: haiku,
+        content: [],
+        cost: Money.USD.make(0),
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: DateTime.makeUnsafe(created) },
+      }),
+    )
+    yield* db
+      .insert(SessionMessageTable)
+      .values({ id: SessionMessage.ID.make(id), session_id: sessionID, type, seq: 1_000, time_created: created, data })
+      .run()
+      .pipe(Effect.orDie)
+    const tool = SessionMessage.AssistantTool.make({
+      type: "tool",
+      id: callID,
+      name: "question",
+      state: SessionMessage.ToolStateRunning.make({ status: "running", input: {}, metadata: {} }),
+      time: { created: DateTime.makeUnsafe(created) },
+    })
+    yield* db
+      .insert(SessionPartTable)
+      .values({
+        message_id: SessionMessage.ID.make(messageID),
+        session_id: sessionID,
+        ordinal: 0,
+        type: "tool",
+        call_id: callID,
+        data: encodePart(tool),
+      })
+      .run()
+      .pipe(Effect.orDie)
+  })
+
+  // The recorded AskUserQuestion turn; `approval` turns its prompt into a Bash approval for the same call.
+  function script(approval = false) {
+    const [startup, turn, answer] = FakeClaude.replay("native-question")
+    const ask = (turn as { replies: any[] }).replies.find((message) => message.request?.subtype === "can_use_tool")
+    const toolUseID: string = ask.request.tool_use_id
+    if (approval) {
+      ask.request.tool_name = "Bash"
+      ask.request.display_name = "Bash"
+      ask.request.input = { command: "ls", description: "List files" }
+    }
+    return { toolUseID, steps: [startup!, turn!, answer!, FakeClaude.expectInterrupt()] }
+  }
+
+  // Streams one native turn for `sessionID` through the plugin's own model
+  const turn = Effect.fn(function* (sessionID: Session.ID) {
+    const aisdk = yield* AISDK.Service
+    const sdk = yield* aisdk.runSDK({
+      model: Model.Info.make({
+        ...Model.Info.default(ClaudeProvider.ID, haiku.id),
+        modelID: haiku.id,
+        package: Provider.aisdk(ClaudeProvider.PACKAGE),
+      }),
+      package: ClaudeProvider.PACKAGE,
+      options: { harness: "native", permissionMode: "default" },
+    })
+    const model: LanguageModelV3 = sdk.sdk.languageModel("haiku")
+    return yield* Effect.promise(() =>
+      model
+        .doStream({
+          prompt: TestSessions.prompt("Ask me which language to use."),
+          headers: { [RequestKind.SESSION_HEADER]: sessionID, [RequestKind.HEADER]: "primary" },
+        })
+        .then((result) => TestSessions.collect(result.stream)),
+    )
+  })
+
+  const newSession = Effect.gen(function* () {
+    const location = yield* Location.Service
+    return yield* (yield* Session.Service).create({ location: { directory: location.directory } })
+  })
+
+  linked.live("a native question asks a form linked to the message holding Claude's call in the database", () =>
+    Effect.gen(function* () {
+      yield* connect
+      const { toolUseID, steps } = script()
+      const claude = FakeClaude.make(steps, { probes: true })
+      const registry = yield* addPlugin(FakeIO.make({ claude }))
+      const session = yield* newSession
+      yield* writeToolPart(session.id, "msg_asking", toolUseID)
+      const forms = yield* Form.Service
+      const running = yield* turn(session.id).pipe(Effect.forkChild)
+      const [form] = yield* eventually(forms.list({ sessionID: session.id }), (list) => list.length > 0)
+      expect(form!.metadata).toEqual({
+        kind: "question",
+        source: "claude-agent",
+        toolUseID,
+        tool: { messageID: "msg_asking", id: toolUseID },
+      })
+      yield* forms.reply({ id: form!.id, answer: { q0: "Go", q1: ["tests", "README"] } })
+      yield* Fiber.join(running)
+      yield* registry.close()
+      claude.check()
+    }),
+  )
+
+  linked.live("a native approval asks with the source of the message holding Claude's call", () =>
+    Effect.gen(function* () {
+      asked.length = 0
+      yield* connect
+      const { toolUseID, steps } = script(true)
+      const claude = FakeClaude.make(steps, { probes: true })
+      const registry = yield* addPlugin(FakeIO.make({ claude }))
+      const session = yield* newSession
+      yield* writeToolPart(session.id, "msg_bash", toolUseID)
+      yield* turn(session.id)
+      expect(asked).toHaveLength(1)
+      expect(asked[0]!.source).toEqual({ type: "tool", messageID: "msg_bash", id: toolUseID })
+      // The request is built as before; only the asked request gains its source.
+      expect(asked[0]!.input.source).toBeUndefined()
+      expect(asked[0]!.input.action).toBe("shell")
+      yield* registry.close()
       claude.check()
     }),
   )
