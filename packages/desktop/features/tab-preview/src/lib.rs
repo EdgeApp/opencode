@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 mod card;
+pub use card::{PROJECT, TITLE};
 pub mod floating;
 pub mod host;
 #[cfg(not(target_arch = "wasm32"))]

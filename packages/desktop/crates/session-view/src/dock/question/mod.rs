@@ -247,10 +247,11 @@ impl Dock {
 /// Intentional divergence from official (where `onKeyDown` is scoped to the dock DOM node): Rune's
 /// `question_key` runs window-wide (`keys.rs:27`), so widgets outside the dock keep their own keys.
 pub(super) fn focus_in_dock(focused: Option<&str>) -> bool {
-    focused.is_none_or(|k| k.starts_with("q-") || k.starts_with("question"))
+    focused.map(crate::dock::unscoped_key).is_none_or(|k| k.starts_with("q-") || k.starts_with("question"))
 }
 
 pub(super) fn focus_in_options(focused: Option<&str>) -> bool {
+    let focused = focused.map(crate::dock::unscoped_key);
     matches!(focused, None | Some("q-custom" | "q-custom-mark")) || focused.is_some_and(|k| k.starts_with("q-opt-") || k.starts_with("q-options-"))
 }
 
@@ -318,6 +319,11 @@ pub(super) enum Problem {
     Max(usize),
 }
 
+/// The tallest the question's face gets by default: the pane less a gap, never under its floor.
+pub fn default_max_h<S: DockHost>(s: &S) -> Option<f32> {
+    s.dock_pane_h().map(|h| (h - shared::PANE_GAP).max(shared::MIN_H))
+}
+
 pub(super) fn problem<S: DockHost>(s: &S, f: &Form, tab: usize) -> Option<Problem> { problem_in(s.dock(), f, tab) }
 
 pub struct Form {
@@ -368,9 +374,9 @@ fn with_asking_ops(s: &dyn ops::DockOps, f: &mut AskingVisit<'_>) {
 pub(super) fn initial_focus_ops(s: &dyn ops::DockOps) -> String {
     let mut out = None;
     with_asking_ops(s, &mut |id, _, fields, _| {
-        out = Some(if s.dock().is_minimized(id) { "q-minimize".to_owned() } else { initial_focus_for(s.dock(), id, fields) });
+        out = Some(if s.dock().is_minimized(id) { crate::dock::scoped_key("q-minimize").into_owned() } else { initial_focus_for(s.dock(), id, fields) });
     });
-    out.unwrap_or_else(|| "q-opt-0".to_owned())
+    out.unwrap_or_else(|| crate::dock::scoped_key("q-opt-0").into_owned())
 }
 
 #[inline]

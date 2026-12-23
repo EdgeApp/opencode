@@ -11,7 +11,7 @@ use rune::{El, Key, TextEdit, TextStyle, Tx, col, icon, row, spacer, text};
 use rune_kit::TextInput;
 use rune_theme_opencode::icons as ic;
 
-use super::{DockHost, Variant, button, face_transition, ops};
+use super::{DockHost, Variant, button, in_scope, in_scope_edit, in_scope_key, ops};
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal, kit};
 
@@ -183,6 +183,15 @@ pub(super) fn has_asking_ops(s: &dyn ops::DockOps) -> bool {
     found
 }
 
+/// The secret face's key prefix in the current dock scope, so the sidebar popover's copy of a
+/// form keys (and takes focus and keystrokes) apart from the chat dock's.
+pub(super) fn dock_prefix() -> &'static str {
+    match crate::dock::scope() {
+        crate::dock::DockScope::Chat => "secret-dock",
+        crate::dock::DockScope::Peek => "pk-secret-dock",
+    }
+}
+
 #[inline(never)]
 pub(super) fn focus_on_morph_ops(s: &mut dyn ops::DockOps, tx: &mut Tx) {
     let mut found = None;
@@ -191,7 +200,7 @@ pub(super) fn focus_on_morph_ops(s: &mut dyn ops::DockOps, tx: &mut Tx) {
         return;
     };
     s.dock_mut().secret.draft_mut(&form_id, default_scope).edit.focused = true;
-    tx.focus_when_shown(format!("secret-dock-input-{form_id}"), tx.focus_visible());
+    tx.focus_when_shown(format!("{}-input-{form_id}", dock_prefix()), tx.focus_visible());
 }
 
 #[inline]
@@ -468,38 +477,38 @@ pub(crate) fn render_secret_form_parts<S: 'static>(p: &Pal, spec: SecretFormSpec
     render_secret_form_parts_inner(p, data, &SecretWire {
         scope: &|b| {
             let (fid, g) = (req.form_id.clone(), guard.clone());
-            b.on_press(move |s: &mut S, tx: &mut Tx| {
+            b.on_press(in_scope(move |s: &mut S, tx: &mut Tx| {
                 if !guard_ok(&g, s) { return; }
                 tx.instant();
                 if let Some(d) = mut_draft(s, &fid, def_scope) {
                     d.scope = if d.scope == EnvSecretScope::Project { EnvSecretScope::Global } else { EnvSecretScope::Project };
                 }
-            })
+            }))
         },
         input: &|input| {
             let (fid_e, fid_c, fid_k, req_s) = (req.form_id.clone(), req.form_id.clone(), req.form_id.clone(), req.clone());
             let (ge, gc, gk, gs) = (guard.clone(), guard.clone(), guard.clone(), guard.clone());
             input
-                .on_edit_opt(move |s: &mut S| guard_ok(&ge, s).then(|| mut_draft(s, &fid_e, def_scope).map(|d| &mut d.edit)).flatten())
-                .on_change(move |s: &mut S, _tx: &mut Tx| { if guard_ok(&gc, s) && let Some(d) = mut_draft(s, &fid_c, def_scope) { d.error = None; } })
-                .on_key(move |s: &mut S, ev, tx| if ev.key == Key::Escape && guard_ok(&gk, s) { on_dismiss(s, &fid_k, tx); true } else { false })
-                .on_submit(move |s: &mut S, tx: &mut Tx| if guard_ok(&gs, s) { submit_secret(s, &req_s, empty_err, is_busy, mut_draft, on_save, tx); })
+                .on_edit_opt(in_scope_edit(move |s: &mut S| guard_ok(&ge, s).then(|| mut_draft(s, &fid_e, def_scope).map(|d| &mut d.edit)).flatten()))
+                .on_change(in_scope(move |s: &mut S, _tx: &mut Tx| { if guard_ok(&gc, s) && let Some(d) = mut_draft(s, &fid_c, def_scope) { d.error = None; } }))
+                .on_key(in_scope_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| if ev.key == Key::Escape && guard_ok(&gk, s) { on_dismiss(s, &fid_k, tx); true } else { false }))
+                .on_submit(in_scope(move |s: &mut S, tx: &mut Tx| if guard_ok(&gs, s) { submit_secret(s, &req_s, empty_err, is_busy, mut_draft, on_save, tx); }))
         },
         eye: &|b| {
             let (fid, g) = (req.form_id.clone(), guard.clone());
-            b.on_press(move |s: &mut S, tx: &mut Tx| {
+            b.on_press(in_scope(move |s: &mut S, tx: &mut Tx| {
                 if !guard_ok(&g, s) { return; }
                 tx.instant();
                 if let Some(d) = mut_draft(s, &fid, def_scope) { d.revealed = !d.revealed; }
-            })
+            }))
         },
         dismiss: &|b| {
             let (fid, g) = (req.form_id.clone(), guard.clone());
-            b.on_press(move |s: &mut S, tx: &mut Tx| if guard_ok(&g, s) { on_dismiss(s, &fid, tx); })
+            b.on_press(in_scope(move |s: &mut S, tx: &mut Tx| if guard_ok(&g, s) { on_dismiss(s, &fid, tx); }))
         },
         save: &|b| {
             let (req_s, g) = (req.clone(), guard.clone());
-            b.on_press(move |s: &mut S, tx: &mut Tx| if guard_ok(&g, s) { submit_secret(s, &req_s, empty_err, is_busy, mut_draft, on_save, tx); })
+            b.on_press(in_scope(move |s: &mut S, tx: &mut Tx| if guard_ok(&g, s) { submit_secret(s, &req_s, empty_err, is_busy, mut_draft, on_save, tx); }))
         },
     })
 }
@@ -528,8 +537,11 @@ fn face_impl<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let (header, input_row) = render_secret_form_parts::<S>(
         p,
         SecretFormSpec {
-            prefix: "secret-dock",
-            row_key: "secret-dock-input-row",
+            prefix: dock_prefix(),
+            row_key: match crate::dock::scope() {
+                crate::dock::DockScope::Chat => "secret-dock-input-row",
+                crate::dock::DockScope::Peek => "pk-secret-dock-input-row",
+            },
             fixed_row_h: false,
             req: &req,
             draft,
@@ -553,7 +565,7 @@ fn face_impl<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         },
     );
     let error = draft.and_then(|d| d.error.as_deref());
-    Some(vec![secret_dock_frame(p, &req.form_id, req.name, header, input_row, error, face_transition(s.knobs()))])
+    Some(vec![secret_dock_frame(p, &req.form_id, req.name, header, input_row, error, (s.dock_face_transition(), s.dock_chrome().framed))])
 }
 
 #[inline(never)]
@@ -583,20 +595,21 @@ fn secret_dock_frame(
     header: El,
     input_row: El,
     error: Option<&str>,
-    fade: rune::Transition,
+    (fade, framed): (rune::Transition, bool),
 ) -> El {
-    let mut body = col().key("secret-dock-body").w_full().px(14.0).py(12.0).gap(8.0).child(header).child(input_row);
+    let mut body = col().key(crate::dock::scoped_key("secret-dock-body").into_owned()).w_full().px(14.0).py(12.0).gap(8.0).child(header).child(input_row);
     if let Some(msg) = error {
-        body = body.child(text(msg.to_owned()).key("secret-dock-error").role("alert").font(ERROR).color(p.danger).wrap());
+        body = body.child(text(msg.to_owned()).key(crate::dock::scoped_key("secret-dock-error").into_owned()).role("alert").font(ERROR).color(p.danger).wrap());
     }
-    with_prefixed_key("secret-dock-", form_id, |k| col().key(k))
-        .role("region")
-        .label(name)
-        .w_full()
-        .radius(crate::composer::RADIUS)
-        .fill(crate::composer::composer_fill(p))
-        .box_shadow(Pal::ring_out(p.bg_base))
-        .elevate(p.raised)
-        .transition(fade)
-        .child(body)
+    let frame = with_stack_key_parts(&[dock_prefix(), "-", form_id], |k| col().key(k)).role("region").label(name).w_full();
+    // A popover that is itself the card draws the face bare (`DockChrome::framed`).
+    let frame = if framed {
+        frame.radius(crate::composer::RADIUS)
+            .fill(crate::composer::composer_fill(p))
+            .box_shadow(Pal::ring_out(p.bg_base))
+            .elevate(p.raised)
+    } else {
+        frame
+    };
+    frame.transition(fade).child(body)
 }

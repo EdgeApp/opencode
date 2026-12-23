@@ -21,11 +21,13 @@ pub(super) const INNER_W: f32 = W - 2.0 * PAD;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const FLOATING_SHADOW_INSET: f32 = 32.0;
 // The card's `font-variant-numeric: tabular-nums` reaches every line.
-pub(super) const PROJECT: TextStyle = TextStyle::new(13.0, 440.0)
+/// The card's project line, which the sidebar's request popover heads with too.
+pub const PROJECT: TextStyle = TextStyle::new(13.0, 440.0)
     .lh(19.5)
     .tracking(-0.04)
     .features("\"tnum\"");
-pub(super) const TITLE: TextStyle = TextStyle::new(13.0, 530.0)
+/// The card's session title.
+pub const TITLE: TextStyle = TextStyle::new(13.0, 530.0)
     .lh(19.5)
     .tracking(-0.04)
     .features("\"tnum\"");
