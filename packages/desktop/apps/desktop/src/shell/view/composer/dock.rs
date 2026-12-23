@@ -87,6 +87,7 @@ fn pending_requests_stamp(s: &App) -> u64 {
                 input,
                 can_save,
                 required,
+                tool,
                 ..
             } => {
                 (
@@ -97,6 +98,7 @@ fn pending_requests_stamp(s: &App) -> u64 {
                     input,
                     *can_save,
                     *required,
+                    tool.is_some(),
                 )
                     .hash(&mut h);
             }
@@ -105,6 +107,7 @@ fn pending_requests_stamp(s: &App) -> u64 {
                 title,
                 fields,
                 secret,
+                tool,
                 ..
             } => {
                 (
@@ -113,6 +116,7 @@ fn pending_requests_stamp(s: &App) -> u64 {
                     title.as_str(),
                     fields.len(),
                     secret.is_some(),
+                    tool.is_some(),
                 )
                     .hash(&mut h);
             }

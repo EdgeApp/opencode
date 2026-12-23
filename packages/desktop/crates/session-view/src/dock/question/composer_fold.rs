@@ -9,9 +9,10 @@ use rune::{Anim, Curve, Easing, El, Tx, col, el, icon, row};
 use rune_theme_opencode::icons as ic;
 
 use super::shared::{
-    COMPOSER_HEADER_CHROME, FOLD, MIN_PROMPT_W, ProgressMode, dock_narrower_than, header_icon_btn,
-    progress, progress_w, use_compact_progress,
+    COMPOSER_HEADER_CHROME, FOLD, MIN_PROMPT_W, ProgressMode, dock_narrower_than, progress, progress_w,
+    use_compact_progress,
 };
+use crate::dock::header_icon_btn;
 use super::*;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
@@ -261,6 +262,27 @@ fn dismiss_button<S: DockHost>(p: &Pal, bound: &std::rc::Rc<BoundRequest>, live:
     }
 }
 
+/// Jump to question: scrolls the chat to the message that asked, shown when the form carries
+/// its `metadata.tool` link.
+fn jump_button<S: DockHost>(p: &Pal, bound: &std::rc::Rc<BoundRequest>, live: bool, track_action_hover: bool) -> El {
+    let b = header_icon_btn(p, "q-jump", opencode_i18n::t!("rune.question.jump"), icon(&ic::ARROW_UP, 16.0).color(p.icon_muted), live);
+    if !live {
+        return b;
+    }
+    let b_press = std::rc::Rc::clone(bound);
+    let b = b.on_press(move |s: &mut S, tx: &mut Tx| {
+        if let Some(f) = asking_for(s, &b_press) {
+            s.dock_jump(tx, &f.id);
+        }
+    });
+    if track_action_hover {
+        let b_hover = std::rc::Rc::clone(bound);
+        b.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| track_actions_hover(s, &b_hover, inside, tx))
+    } else {
+        b
+    }
+}
+
 /// `question-fold-toggle` (`question-answer-composer.css:320-355`).
 fn open_fold_button<S: DockHost>(p: &Pal, bound: &std::rc::Rc<BoundRequest>, live: bool, shown: bool) -> El {
     let btn = el()
@@ -313,15 +335,18 @@ fn restore_button<S: DockHost>(p: &Pal, bound: &std::rc::Rc<BoundRequest>, live:
     })
 }
 
+/// What Jump adds to the header's actions: its 28 pt button and the 8 pt gap before it.
+const JUMP_W: f32 = 36.0;
+
 #[inline(never)]
-fn header_layout(total: usize, minimized: bool) -> (ProgressMode, f32, bool) {
+fn header_layout(total: usize, minimized: bool, linked: bool) -> (ProgressMode, f32, bool) {
     let sibling_actions_w = if total > 1 {
         if minimized { 72.0 } else { 36.0 }
     } else if minimized {
         64.0
     } else {
         60.0
-    };
+    } + if linked { JUMP_W } else { 0.0 };
     let progress_mode = if total > 1 && use_compact_progress(total, COMPOSER_HEADER_CHROME + sibling_actions_w + MIN_PROMPT_W) {
         ProgressMode::Compact { show_counter: true }
     } else {
@@ -331,17 +356,17 @@ fn header_layout(total: usize, minimized: bool) -> (ProgressMode, f32, bool) {
     (progress_mode, actions_w, dock_narrower_than(COMPOSER_HEADER_CHROME + actions_w + MIN_PROMPT_W))
 }
 
-pub(super) fn prompt_width(total: usize, minimized: bool) -> f32 {
-    let (_, actions_w, stacked) = header_layout(total, minimized);
+pub(super) fn prompt_width(total: usize, minimized: bool, linked: bool) -> f32 {
+    let (_, actions_w, stacked) = header_layout(total, minimized, linked);
     let chrome = if stacked { 28.0 } else { COMPOSER_HEADER_CHROME + actions_w };
     (crate::style::dock_w() - chrome).max(MIN_PROMPT_W)
 }
 
 #[inline(never)]
-fn header_actions(minimized: bool, fold_focused: bool, dashes: Option<El>, fold_btn: El, dismiss_btn: El) -> El {
+fn header_actions(minimized: bool, fold_focused: bool, dashes: Option<El>, fold_btn: El, jump_btn: Option<El>, dismiss_btn: El) -> El {
     let actions = row().key("q-header-actions").mr(-3.0).gap(8.0).center_y().hit();
     let Some(dashes) = dashes else {
-        return actions.child(fold_btn).child(dismiss_btn);
+        return actions.child(fold_btn).children(jump_btn).child(dismiss_btn);
     };
     let dashes = dashes
         .opacity(if !minimized && fold_focused { 0.0 } else { 1.0 })
@@ -364,7 +389,7 @@ fn header_actions(minimized: bool, fold_focused: bool, dashes: Option<El>, fold_
         // keyboard focus on `q-minimize` raises the chevron and hides the dashes.
         row().key("q-fold-swap").min_h(24.0).min_w(24.0).center_y().child(fold_overlay).child(dashes)
     };
-    actions.child(swap).child(dismiss_btn)
+    actions.child(swap).children(jump_btn).child(dismiss_btn)
 }
 
 #[inline(never)]
@@ -395,7 +420,7 @@ pub(super) fn header<S: DockHost>(s: &S, p: &Pal, f: &Form, bound: &std::rc::Rc<
     let total = f.fields.len();
     let tint = header_tint(s, &f.id, live);
     let fold_focused = s.dock().state.for_form(&f.id).is_some_and(|a| a.fold == FoldPhase::Open { fold_key_focused: true });
-    let (progress_mode, _, stacked) = header_layout(total, minimized);
+    let (progress_mode, _, stacked) = header_layout(total, minimized, f.linked);
     let dashes = (total > 1).then(|| progress(s, p, f, bound, tab, live, progress_mode));
     let fold_btn = if minimized {
         restore_button::<S>(p, bound, live)
@@ -403,7 +428,8 @@ pub(super) fn header<S: DockHost>(s: &S, p: &Pal, f: &Form, bound: &std::rc::Rc<
         open_fold_button::<S>(p, bound, live, if total > 1 { fold_focused } else { tint || fold_focused })
     };
     let dismiss_btn = dismiss_button::<S>(p, bound, live, total <= 1 && !minimized);
-    let mut actions = header_actions(minimized, fold_focused, dashes, fold_btn, dismiss_btn);
+    let jump_btn = f.linked.then(|| jump_button::<S>(p, bound, live, total <= 1 && !minimized));
+    let mut actions = header_actions(minimized, fold_focused, dashes, fold_btn, jump_btn, dismiss_btn);
     if live && (minimized || total > 1) {
         let b_hover = std::rc::Rc::clone(bound);
         actions = actions.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| track_actions_hover(s, &b_hover, inside, tx));

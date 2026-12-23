@@ -273,11 +273,6 @@ pub(super) fn attach_option_content(base: El, p: &Pal, opt: OptionContent<'_>) -
         .children((opt.idx < 9).then(|| shortcut(p, opt.idx + 1, opt.picked, opt.instant)))
 }
 
-pub(super) fn header_icon_btn(p: &Pal, key: &'static str, label: &'static str, glyph: El, live: bool) -> El {
-    let b = el().key(key).role("button").label(label).size(28.0, 28.0).radius(6.0).center().child(glyph);
-    if live { b.focus_default(p).help(label).help_above().hover(p.hover).press(p.pressed) } else { b.opacity(0.5).disabled(true).focusable(false) }
-}
-
 pub(super) struct CustomInputSpec<S> {
     pub font: TextStyle,
     pub label: &'static str,
