@@ -8,7 +8,7 @@
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use super::{Field, FieldKind, FieldOption, Pending, PermissionAutomation, PermissionInput};
+use super::{Field, FieldKind, FieldOption, Pending, PermissionAutomation, PermissionInput, ToolLink};
 use crate::json::lenient::{
     DataList, KeyStr, SeqItem, StrictIgnored, StrictLenientBool, StrictLenientString,
     StrictLenientU64, StrictSeq, StrictStringItem, lenient_arms, strict_drain_map,
@@ -150,6 +150,42 @@ strict_map!('de, PermissionMeta, PermissionMeta::default(), |map| {
     Ok(out)
 });
 
+/// `{ messageID, id }` (`callID` accepted for `id`) of a form's `metadata.tool`, and, with
+/// `type`, of a permission's `source`.
+#[derive(Default)]
+struct WireLink {
+    kind: Option<String>,
+    message_id: Option<String>,
+    id: Option<String>,
+    call_id: Option<String>,
+}
+
+impl WireLink {
+    fn tool_link(&self) -> Option<ToolLink> {
+        let text = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        Some(ToolLink { message_id: text(&self.message_id)?, call_id: text(&self.id).or_else(|| text(&self.call_id))? })
+    }
+    fn tool_source(&self) -> Option<ToolLink> {
+        (self.kind.as_deref() == Some("tool")).then(|| self.tool_link()).flatten()
+    }
+}
+
+strict_map!('de, WireLink, WireLink::default(), |map| {
+    let mut out = WireLink::default();
+    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
+        match &*k {
+            "type" => out.kind = map.next_value::<StrictLenientString>()?.0,
+            "messageID" => out.message_id = map.next_value::<StrictLenientString>()?.0,
+            "id" => out.id = map.next_value::<StrictLenientString>()?.0,
+            "callID" => out.call_id = map.next_value::<StrictLenientString>()?.0,
+            _ => {
+                map.next_value::<StrictIgnored>()?;
+            }
+        }
+    }
+    Ok(out)
+});
+
 struct WirePermission(Option<Pending>);
 
 impl SeqItem for WirePermission {
@@ -168,6 +204,7 @@ strict_map!('de, WirePermission, WirePermission(None), |map| {
     let mut message = String::new();
     let mut meta = PermissionMeta::default();
     let mut can_save = false;
+    let mut source = WireLink::default();
 
     while let Some(k) = map.next_key::<KeyStr<'de>>()? {
         match &*k {
@@ -179,6 +216,7 @@ strict_map!('de, WirePermission, WirePermission(None), |map| {
             "message" => message = map.next_value::<StrictLenientString>()?.0.unwrap_or_default(),
             "metadata" => meta = map.next_value::<PermissionMeta>()?,
             "save" => can_save = map.next_value::<NonEmptySeq>()?.0,
+            "source" => source = map.next_value::<WireLink>()?,
             _ => {
                 map.next_value::<StrictIgnored>()?;
             }
@@ -223,6 +261,7 @@ strict_map!('de, WirePermission, WirePermission(None), |map| {
             .into()
         }),
         required: meta.required,
+        tool: source.tool_source(),
     })))
 });
 
@@ -268,20 +307,6 @@ strict_map!('de, FormStateStatus, FormStateStatus(None), |map| {
     Ok(FormStateStatus(status))
 });
 
-struct ToolId(Option<String>);
-
-strict_map!('de, ToolId, ToolId(None), |map| {
-    let mut id = None;
-    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        if &*k == "id" {
-            id = map.next_value::<StrictLenientString>()?.0;
-        } else {
-            map.next_value::<StrictIgnored>()?;
-        }
-    }
-    Ok(ToolId(id))
-});
-
 #[derive(Default)]
 struct FormMeta {
     kind: Option<String>,
@@ -289,11 +314,12 @@ struct FormMeta {
     reason: Option<String>,
     project_id: Option<String>,
     default_scope: Option<String>,
-    call_id: Option<String>,
+    tool: WireLink,
 }
 
 impl FormMeta {
-    fn into_secret_and_kind(self) -> (Option<SecretRequestMeta>, Option<String>) {
+    fn into_secret_kind_and_tool(self) -> (Option<SecretRequestMeta>, Option<String>, Option<ToolLink>) {
+        let tool = self.tool.tool_link();
         let secret = if self.kind.as_deref() == Some("env-secret") {
             self.name
                 .as_deref()
@@ -319,7 +345,8 @@ impl FormMeta {
                         _ => EnvSecretScope::Global,
                     };
                     let call_id = self
-                        .call_id
+                        .tool
+                        .id
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -336,7 +363,7 @@ impl FormMeta {
             None
         };
         let kind = self.kind.filter(|k| !k.is_empty());
-        (secret, kind)
+        (secret, kind, tool)
     }
 }
 
@@ -349,7 +376,7 @@ strict_map!('de, FormMeta, FormMeta::default(), |map| {
             "reason" => out.reason = map.next_value::<StrictLenientString>()?.0,
             "projectID" => out.project_id = map.next_value::<StrictLenientString>()?.0,
             "defaultScope" => out.default_scope = map.next_value::<StrictLenientString>()?.0,
-            "tool" => out.call_id = map.next_value::<ToolId>()?.0,
+            "tool" => out.tool = map.next_value::<WireLink>()?,
             _ => {
                 map.next_value::<StrictIgnored>()?;
             }
@@ -501,7 +528,7 @@ impl FormBody {
                 .or(self.directory)
                 .filter(|d| !d.is_empty())
         });
-        let (secret, kind) = self.meta.into_secret_and_kind();
+        let (secret, kind, tool) = self.meta.into_secret_kind_and_tool();
         Some(Pending::Form {
             id: self.id,
             session: self.session,
@@ -510,6 +537,7 @@ impl FormBody {
             fields: self.fields,
             secret,
             kind,
+            tool,
         })
     }
 }

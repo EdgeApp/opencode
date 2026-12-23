@@ -285,8 +285,9 @@ pub(super) fn plugin_editors_and_events_bytes(plugins: &crate::plugin_host::Plug
 fn pending_heap_bytes(p: &opencode_kit::model::Pending) -> usize {
     use opencode_kit::model::{Pending, PermissionInput};
     match p {
-        Pending::Permission { id, session, action, resources, message, input, .. } => id
+        Pending::Permission { id, session, action, resources, message, input, tool, .. } => id
             .capacity()
+            .saturating_add(tool.as_ref().map_or(0, |t| t.message_id.capacity() + t.call_id.capacity()))
             .saturating_add(session.capacity())
             .saturating_add(action.capacity())
             .saturating_add(vec_bytes(resources))
@@ -300,9 +301,10 @@ fn pending_heap_bytes(p: &opencode_kit::model::Pending) -> usize {
                         title.capacity() + provider.capacity() + destination.capacity() + visibility.capacity(),
                 }
             })),
-        Pending::Form { id, session, directory, title, fields, secret, kind } => {
+        Pending::Form { id, session, directory, title, fields, secret, kind, tool } => {
             let mut total = id
                 .capacity()
+                .saturating_add(tool.as_ref().map_or(0, |t| t.message_id.capacity() + t.call_id.capacity()))
                 .saturating_add(session.capacity())
                 .saturating_add(directory.as_ref().map_or(0, String::capacity))
                 .saturating_add(title.capacity())
