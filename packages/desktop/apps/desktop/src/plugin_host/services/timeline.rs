@@ -71,18 +71,32 @@ pub enum TimelineNavState {
         first_msg_id: Option<String>,
         deadline: f64,
     },
-    /// Assistant row revealed via `scroll_into_view_in`; placing below sticky header next frame
+    /// Assistant row revealed (`timeline_jump::reveal`); placing below sticky header next frame
     /// without touching `MESSAGE_NAV`'s user-prompt cursor.
-    Placing { target: RowTarget, highlight: bool },
+    Placing { target: RowTarget, highlight: bool, cut: Cut },
     /// Briefly highlighting `row_key` after landing.
     Pulsing { target: RowTarget, until: f64 },
+}
+
+/// Whether the reveal cut an out-of-view row near its place before the glide, and where its top
+/// went, in points below the viewport's top.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Cut {
+    /// No cut: the row was in view, or the place is instant.
+    #[default]
+    None,
+    /// Cut this commit; the place waits for the frame that draws it.
+    Pending(f32),
+    /// The cut has drawn; the glide starts from it.
+    Drawn(f32),
 }
 
 pub enum TimelineNavEvent {
     BeginOpening { target: SeekQuery, now: f64 },
     BeginPaging { target: SeekQuery, first_msg_id: Option<String>, now: f64 },
     AdvancePage { first_msg_id: Option<String>, now: f64 },
-    BeginPlacing { target: RowTarget, highlight: bool },
+    BeginPlacing { target: RowTarget, highlight: bool, cut: Cut },
+    CutDrawn,
     Pulse { target: RowTarget, now: f64 },
     Tick { now: f64 },
     Clear,
@@ -114,8 +128,14 @@ pub fn step(state: &mut TimelineNavState, event: TimelineNavEvent) -> Option<Tim
             }
             None
         }
-        TimelineNavEvent::BeginPlacing { target, highlight } => {
-            *state = TimelineNavState::Placing { target, highlight };
+        TimelineNavEvent::BeginPlacing { target, highlight, cut } => {
+            *state = TimelineNavState::Placing { target, highlight, cut };
+            Some(TimelineNavEffect::WakeNextFrame)
+        }
+        TimelineNavEvent::CutDrawn => {
+            let TimelineNavState::Placing { cut, .. } = state else { return None };
+            let Cut::Pending(at) = *cut else { return None };
+            *cut = Cut::Drawn(at);
             Some(TimelineNavEffect::WakeNextFrame)
         }
         TimelineNavEvent::Pulse { target, now } => {
@@ -432,6 +452,13 @@ pub(crate) fn find_row_for_message(app: &App, sid: &str, message_id: &str) -> Op
     None
 }
 
+/// Where a placed row's top lands, in points below the timeline viewport's top: just under the
+/// sticky header.
+fn place_top(app: &App) -> f32 {
+    let top = if app.narrow() { 0.0 } else { session_view::style::HEADER_H + session_view::style::timeline_top() };
+    top + 16.0
+}
+
 fn apply_effect(effect: Option<TimelineNavEffect>, tx: &mut Tx) {
     match effect {
         Some(TimelineNavEffect::WakeAt(due)) => tx.wake_at(due),
@@ -550,16 +577,18 @@ fn scroll_loaded(app: &mut App, target: &SeekQuery, tx: &mut Tx) -> bool {
     let Some((row_key, is_user)) = found else {
         return false;
     };
-    tx.instant();
     let row = RowTarget { server: target.server.clone(), session: target.session.clone(), row_key };
-    if is_user && crate::message_nav::jump_to(app, &target.session, &target.message_id, tx) {
-        pulse_or_clear(app, row, target.highlight, tx);
-        return true;
+    if is_user {
+        tx.instant();
+        if crate::message_nav::jump_to(app, &target.session, &target.message_id, tx) {
+            pulse_or_clear(app, row, target.highlight, tx);
+            return true;
+        }
     }
     // Assistant or non-prompt row: reveal now and place under sticky header on the next frame
     // without polluting `MESSAGE_NAV`'s user-prompt cursor.
-    tx.scroll_into_view_in(format!("scroll-{}", row.session), row.row_key.clone());
-    step_nav_tx(app, TimelineNavEvent::BeginPlacing { target: row, highlight: target.highlight }, tx);
+    let cut = super::timeline_jump::reveal(app, &row, place_top(app), tx);
+    step_nav_tx(app, TimelineNavEvent::BeginPlacing { target: row, highlight: target.highlight, cut }, tx);
     true
 }
 
@@ -652,16 +681,15 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let current = app.kernel.slots.untracked(&TIMELINE_NAV).state.clone();
     match current {
         TimelineNavState::Idle => changed,
-        TimelineNavState::Placing { target, highlight } => {
+        TimelineNavState::Placing { target, highlight, cut } => {
             if !current_server_session(app, &target.server, &target.session) {
                 return clear_nav(app);
             }
-            let top = if app.narrow() {
-                0.0
-            } else {
-                session_view::style::HEADER_H + session_view::style::timeline_top()
-            };
-            tx.scroll_key_to(target.row_key.clone(), top + 16.0);
+            if matches!(cut, Cut::Pending(_)) {
+                step_nav_tx(app, TimelineNavEvent::CutDrawn, tx);
+                return true;
+            }
+            super::timeline_jump::place(app, &target, place_top(app), cut, tx);
             pulse_or_clear(app, target, highlight, tx);
             true
         }

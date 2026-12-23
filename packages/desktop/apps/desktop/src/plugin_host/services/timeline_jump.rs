@@ -10,7 +10,7 @@ use opencode_kit::servers::ServerKey;
 use rune::Tx;
 use session_view::timeline::{RowContent, TurnRowKind};
 
-use super::timeline::{SeekQuery, TimelineNavEvent, current_server_session, find_row_for_message, seek_in_active_session, step_nav_tx};
+use super::timeline::{Cut, RowTarget, SeekQuery, TimelineNavEvent, current_server_session, find_row_for_message, seek_in_active_session, step_nav_tx};
 use crate::App;
 
 /// The row to land on for tool call `call_id` of assistant message `message_id`, in order: the
@@ -82,4 +82,68 @@ pub fn jump_to_request(app: &mut App, server: ServerKey, session_id: String, lin
     use crate::session_menu::SessionMenuHost as _;
     app.open_session(&target.server, &target.session, tx);
     step_nav_tx(app, TimelineNavEvent::BeginOpening { target, now: tx.clock() }, tx);
+}
+
+/// How far below its landing place a reveal cuts a row that is out of view, as a share of the
+/// viewport's height, so the glide that follows covers a visible stretch.
+const LEAD: f32 = 0.5;
+
+/// Whether placing a row glides: the timeline scrolls smoothly and Reduce Motion is off.
+fn glides(app: &App) -> bool {
+    session_view::TimelineHost::smooth_scroll(app) && !*app.appearance_state.reduced_motion
+}
+
+/// Brings `row` near the viewport before [`place`] lands it `at` points below the viewport's
+/// top. A row in view stays where it is ([`Cut::None`]). One out of view is cut to `LEAD` of a
+/// viewport below its place, still inside the viewport so it mounts and measures there, and the
+/// glide carries it the rest of the way ([`Cut::Pending`]). Without the glide the row is revealed
+/// at once, as before.
+pub(crate) fn reveal(app: &App, row: &RowTarget, at: f32, tx: &mut Tx) -> Cut {
+    if !glides(app) {
+        tx.instant();
+        tx.scroll_into_view_in(format!("scroll-{}", row.session), row.row_key.clone());
+        return Cut::None;
+    }
+    let marks = app.timeline_fx.ends.recall.marks(&row.session);
+    if marks.with_visible(|keys| keys.contains(&row.row_key)) {
+        return Cut::None;
+    }
+    let vh = marks.viewport_height().unwrap_or(2.0 * at);
+    let from = at + (vh * LEAD).min(vh - at - CUT_ROOM).max(0.0);
+    tx.scroll_key_to(row.row_key.clone(), from);
+    Cut::Pending(from)
+}
+
+/// What a cut row keeps of the viewport under its top, so enough of it shows to mount.
+const CUT_ROOM: f32 = 48.0;
+
+/// Lands `row`'s top `at` points below the timeline viewport's top. With the glide it eases there
+/// on the timeline's scroll spring (`tok::motion::GLIDE`, critically damped: no overshoot) from
+/// where the row drew last frame, or from where [`reveal`]'s drawn cut left it; otherwise, and
+/// when neither is known, it jumps there.
+pub(crate) fn place(app: &App, row: &RowTarget, at: f32, cut: Cut, tx: &mut Tx) {
+    if !glides(app) {
+        tx.scroll_key_to(row.row_key.clone(), at);
+        return;
+    }
+    let from = match cut {
+        Cut::Drawn(from) => Some(from),
+        Cut::None | Cut::Pending(_) => None,
+    };
+    let (session, key) = (row.session.clone(), row.row_key.clone());
+    let scroll = format!("scroll-{session}");
+    tx.read_scroll_offset(scroll.clone(), move |app: &mut App, pos, tx| {
+        let marks = app.timeline_fx.ends.recall.marks(&session);
+        let drawn = marks
+            .with_visible(|keys| keys.contains(&key))
+            .then(|| marks.row_drawn_rect(&key).zip(marks.view_drawn_rect()).map(|(r, v)| r[1] - v[1]))
+            .flatten();
+        match pos.zip(drawn.or(from)) {
+            Some((pos, top)) => {
+                tx.animated();
+                tx.scroll_to(scroll, 0.0, (pos.offset[1] + top - at).max(0.0));
+            }
+            None => tx.scroll_key_to(key, at),
+        }
+    });
 }
