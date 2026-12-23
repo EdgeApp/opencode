@@ -41,6 +41,8 @@ pub struct SeekQuery {
     pub session: String,
     pub message_id: String,
     pub highlight: bool,
+    /// Land on the row of this tool call of `message_id` (`timeline_jump::find_row_for_call`).
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,7 +52,7 @@ pub struct RowTarget {
     pub row_key: String,
 }
 
-fn current_server_session(app: &App, server: &ServerKey, session: &str) -> bool {
+pub(crate) fn current_server_session(app: &App, server: &ServerKey, session: &str) -> bool {
     same_peer_key(crate::servers::runtime::active(app), server)
         && matches!(&*app.route, crate::Route::Session { server: rsrv, id } if id == session && same_peer_key(rsrv, server))
 }
@@ -389,7 +391,7 @@ fn first_message_id(app: &App, sid: &str) -> Option<String> {
 }
 
 /// Finds the first projected timeline row key representing `message_id` in session `sid`.
-fn find_row_for_message(app: &App, sid: &str, message_id: &str) -> Option<(String, bool)> {
+pub(crate) fn find_row_for_message(app: &App, sid: &str, message_id: &str) -> Option<(String, bool)> {
     let t = app.transcripts.get(sid)?;
     let rows = session_view::timeline::rows(app, t);
     for r in rows.iter() {
@@ -461,7 +463,7 @@ fn step_nav(app: &mut App, event: TimelineNavEvent) -> Option<TimelineNavEffect>
     step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, event)
 }
 
-fn step_nav_tx(app: &mut App, event: TimelineNavEvent, tx: &mut Tx) {
+pub(crate) fn step_nav_tx(app: &mut App, event: TimelineNavEvent, tx: &mut Tx) {
     apply_effect(step_nav(app, event), tx);
 }
 
@@ -507,18 +509,18 @@ pub fn scroll_to_message(
             return;
         }
         app.open(&sid, tx);
-        let target = SeekQuery { server, session: sid, message_id, highlight };
+        let target = SeekQuery { server, session: sid, message_id, highlight, call_id: None };
         step_nav_tx(app, TimelineNavEvent::BeginOpening { target, now: tx.clock() }, tx);
         return;
     }
-    seek_in_active_session(app, SeekQuery { server, session: sid, message_id, highlight }, tx);
+    seek_in_active_session(app, SeekQuery { server, session: sid, message_id, highlight, call_id: None }, tx);
 }
 
 fn is_projection_partial(app: &App, sid: &str) -> bool {
     app.transcripts.get(sid).is_some_and(|t| session_view::timeline::rows(app, t).is_partial())
 }
 
-fn seek_in_active_session(app: &mut App, target: SeekQuery, tx: &mut Tx) {
+pub(crate) fn seek_in_active_session(app: &mut App, target: SeekQuery, tx: &mut Tx) {
     if scroll_loaded(app, &target, tx) {
         return;
     }
@@ -541,8 +543,11 @@ fn seek_after_miss(app: &mut App, target: SeekQuery, tx: &mut Tx) {
 }
 
 fn scroll_loaded(app: &mut App, target: &SeekQuery, tx: &mut Tx) -> bool {
-    let Some((row_key, is_user)) = find_row_for_message(app, &target.session, &target.message_id)
-    else {
+    let found = match &target.call_id {
+        Some(call) => super::timeline_jump::find_row_for_call(app, &target.session, &target.message_id, call).map(|k| (k, false)),
+        None => find_row_for_message(app, &target.session, &target.message_id),
+    };
+    let Some((row_key, is_user)) = found else {
         return false;
     };
     tx.instant();

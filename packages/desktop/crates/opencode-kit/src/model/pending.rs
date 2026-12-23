@@ -23,6 +23,14 @@ pub enum PermissionInput {
     Publish { title: String, provider: String, destination: String, visibility: String },
 }
 
+/// The assistant message and tool call a request belongs to: a form's `metadata.tool`
+/// (`packages/core/src/tool/plugin/question.ts`) or a permission's `source` of type `"tool"`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct ToolLink {
+    pub message_id: String,
+    pub call_id: String,
+}
+
 /// Something a session is waiting on a person for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pending {
@@ -39,6 +47,8 @@ pub enum Pending {
         can_save: bool,
         automation: Option<Arc<PermissionAutomation>>,
         required: bool,
+        /// `source` when its `type` is `"tool"`.
+        tool: Option<ToolLink>,
     },
     /// A form, such as the question tool's or a global MCP elicitation (`session == "global"`).
     /// `directory` preserves `eventLocation.directory` (or the queried `GET /api/form` directory)
@@ -52,6 +62,8 @@ pub enum Pending {
         secret: Option<SecretRequestMeta>,
         /// `metadata.kind` (`"question"`, `"mcp-elicitation"`, `"websearch.provider"`, `"env-secret"`, ...).
         kind: Option<String>,
+        /// `metadata.tool`.
+        tool: Option<ToolLink>,
     },
 }
 
@@ -70,6 +82,12 @@ impl Pending {
         match self {
             Pending::Permission { .. } => None,
             Pending::Form { directory, .. } => directory.as_deref(),
+        }
+    }
+    /// The message and tool call that asked, when the request carries one.
+    pub fn tool(&self) -> Option<&ToolLink> {
+        match self {
+            Pending::Permission { tool, .. } | Pending::Form { tool, .. } => tool.as_ref(),
         }
     }
 
@@ -168,7 +186,16 @@ pub fn parse_form(v: &Value) -> Option<Pending> {
         .collect();
     let secret = parse_secret_request_meta(&v["metadata"]);
     let kind = v["metadata"]["kind"].as_str().filter(|k| !k.is_empty()).map(str::to_owned);
-    Some(Pending::Form { id, session: s(&v["sessionID"]), directory, title: s(&v["title"]), fields, secret, kind })
+    let tool = tool_link(&v["metadata"]["tool"]);
+    Some(Pending::Form { id, session: s(&v["sessionID"]), directory, title: s(&v["title"]), fields, secret, kind, tool })
+}
+
+/// `{ messageID, id }` (or `callID` for `id`); `None` unless both are non-empty strings.
+pub(crate) fn tool_link(v: &Value) -> Option<ToolLink> {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let message_id = text("messageID")?.to_owned();
+    let call_id = text("id").or_else(|| text("callID"))?.to_owned();
+    Some(ToolLink { message_id, call_id })
 }
 
 fn parse_secret_request_meta(meta: &Value) -> Option<SecretRequestMeta> {

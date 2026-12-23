@@ -324,6 +324,8 @@ pub struct Form {
     pub id: String,
     pub session: String,
     pub fields: Vec<Field>,
+    /// Whether the form carries the message and tool call that asked it (`metadata.tool`).
+    pub linked: bool,
 }
 
 impl Form {
@@ -339,18 +341,18 @@ impl Form {
 }
 
 #[inline(never)]
-fn with_asking_ops(s: &dyn ops::DockOps, f: &mut dyn FnMut(&str, &str, &[Field])) {
+fn with_asking_ops(s: &dyn ops::DockOps, f: &mut dyn FnMut(&str, &str, &[Field], bool)) {
     let Some(active) = s.active_session_id() else { return };
     let (mut is_child, mut called) = (None, false);
     s.visit_dock_pending(active, &mut |p| {
-        if let Pending::Form { id, session, fields, secret: None, .. } = p
+        if let Pending::Form { id, session, fields, secret: None, tool, .. } = p
             && !fields.is_empty()
             && (!*is_child.get_or_insert_with(|| s.dock_parent(active).is_some())
                 || ops::perm_under(s, session, active))
         {
             if !called {
                 called = true;
-                f(id, session, fields);
+                f(id, session, fields, tool.is_some());
             }
             ControlFlow::Break(())
         } else {
@@ -362,7 +364,7 @@ fn with_asking_ops(s: &dyn ops::DockOps, f: &mut dyn FnMut(&str, &str, &[Field])
 #[inline(never)]
 pub(super) fn initial_focus_ops(s: &dyn ops::DockOps) -> String {
     let mut out = None;
-    with_asking_ops(s, &mut |id, _, fields| {
+    with_asking_ops(s, &mut |id, _, fields, _| {
         out = Some(if s.dock().is_minimized(id) { "q-minimize".to_owned() } else { initial_focus_for(s.dock(), id, fields) });
     });
     out.unwrap_or_else(|| "q-opt-0".to_owned())
@@ -371,15 +373,15 @@ pub(super) fn initial_focus_ops(s: &dyn ops::DockOps) -> String {
 #[inline]
 pub(super) fn with_asking<S: DockHost, R>(s: &S, f: impl FnOnce(&str, &str, &[Field]) -> R) -> Option<R> {
     let (mut f, mut out) = (Some(f), None);
-    with_asking_ops(s, &mut |id, session, fields| { if let Some(f) = f.take() { out = Some(f(id, session, fields)); } });
+    with_asking_ops(s, &mut |id, session, fields, _| { if let Some(f) = f.take() { out = Some(f(id, session, fields)); } });
     out
 }
 
 #[inline(never)]
 pub(super) fn asking_ops(s: &dyn ops::DockOps) -> Option<Form> {
     let mut out = None;
-    with_asking_ops(s, &mut |id, session, fields| {
-        out = Some(Form { id: id.to_owned(), session: session.to_owned(), fields: fields.to_vec() });
+    with_asking_ops(s, &mut |id, session, fields, linked| {
+        out = Some(Form { id: id.to_owned(), session: session.to_owned(), fields: fields.to_vec(), linked });
     });
     out
 }
@@ -391,7 +393,7 @@ pub fn asking<S: DockHost>(s: &S) -> Option<Form> { asking_ops(s) }
 fn asking_matches_ops(s: &dyn ops::DockOps, bound: &BoundRequest) -> bool {
     if !ops::bound_matches_context(bound, s) { return false; }
     let mut matched = false;
-    with_asking_ops(s, &mut |id, session, _| matched = id == bound.id && session == bound.session);
+    with_asking_ops(s, &mut |id, session, _, _| matched = id == bound.id && session == bound.session);
     matched
 }
 
@@ -402,9 +404,9 @@ pub(super) fn asking_matches<S: DockHost>(s: &S, bound: &BoundRequest) -> bool {
 pub(super) fn asking_for_ops(s: &dyn ops::DockOps, bound: &BoundRequest) -> Option<Form> {
     if !ops::bound_matches_context(bound, s) { return None; }
     let mut out = None;
-    with_asking_ops(s, &mut |id, session, fields| {
+    with_asking_ops(s, &mut |id, session, fields, linked| {
         if id == bound.id && session == bound.session {
-            out = Some(Form { id: id.to_owned(), session: session.to_owned(), fields: fields.to_vec() });
+            out = Some(Form { id: id.to_owned(), session: session.to_owned(), fields: fields.to_vec(), linked });
         }
     });
     out
@@ -416,7 +418,7 @@ pub(super) fn asking_for<S: DockHost>(s: &S, bound: &BoundRequest) -> Option<For
 #[inline(never)]
 pub(super) fn id_ops(s: &dyn ops::DockOps) -> Option<String> {
     let mut out = None;
-    with_asking_ops(s, &mut |id, _, _| out = Some(id.to_owned()));
+    with_asking_ops(s, &mut |id, _, _, _| out = Some(id.to_owned()));
     out
 }
 
@@ -426,7 +428,7 @@ pub fn id<S: DockHost>(s: &S) -> Option<String> { id_ops(s) }
 #[inline(never)]
 pub(super) fn has_asking_ops(s: &dyn ops::DockOps) -> bool {
     let mut found = false;
-    with_asking_ops(s, &mut |_, _, _| found = true);
+    with_asking_ops(s, &mut |_, _, _, _| found = true);
     found
 }
 
@@ -460,7 +462,7 @@ pub(super) fn set_modality_host<S: DockHost>(s: &mut S, f: &Form, m: InputModali
 #[inline(never)]
 fn takes_text_ops(s: &dyn ops::DockOps) -> bool {
     let mut out = false;
-    with_asking_ops(s, &mut |id, _, fields| {
+    with_asking_ops(s, &mut |id, _, fields, _| {
         let d = s.dock();
         let (tab, _) = place_for(d, id, fields);
         out = editing_key(d, id, &fields[tab].key);
@@ -480,7 +482,7 @@ fn active_input_ops(s: &dyn ops::DockOps) -> Option<(Form, usize)> {
 #[inline(never)]
 fn can_insert_text_ops(s: &dyn ops::DockOps) -> bool {
     let mut out = false;
-    with_asking_ops(s, &mut |id, _, fields| out = s.dock().focused_field(id, fields).is_some() && !s.dock_busy(id));
+    with_asking_ops(s, &mut |id, _, fields, _| out = s.dock().focused_field(id, fields).is_some() && !s.dock_busy(id));
     out
 }
 
