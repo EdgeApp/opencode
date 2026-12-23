@@ -7,6 +7,7 @@ use super::*;
 use opencode_i18n::t;
 
 mod dock;
+use crate::shell::navigation::request_peek::host as peek;
 mod keys;
 mod toolbar;
 pub(super) mod touch;
@@ -187,12 +188,13 @@ fn composer_attachment_pairs(app: &App) -> Vec<(String, String)> {
 
 impl session_view::dock::DockHost for App {
     fn dock(&self) -> &session_view::dock::Dock {
-        self.kernel.slots.get(&crate::question::QUESTION)
+        peek::dock(self)
     }
     fn dock_mut(&mut self) -> &mut session_view::dock::Dock {
-        self.kernel.slots.get_mut(&crate::question::QUESTION)
+        peek::dock_mut(self)
     }
     fn dock_pending(&self, id: &str) -> Vec<opencode_kit::model::Pending> {
+        if peek::peeking() { return peek::pending(self, id) }
         self.pending_for(id).into_iter().cloned().collect()
     }
     fn visit_dock_pending(
@@ -200,6 +202,7 @@ impl session_view::dock::DockHost for App {
         id: &str,
         f: &mut dyn FnMut(&opencode_kit::model::Pending) -> std::ops::ControlFlow<()>,
     ) {
+        if peek::peeking() { return peek::visit(self, id, f) }
         // `pending_for` dereferences `Tracked<Vec<Pending>>` (so empty reads stay subscribed) and
         // yields borrowed `&Pending` without cloning entries.
         for p in self.pending_for(id) {
@@ -209,6 +212,7 @@ impl session_view::dock::DockHost for App {
         }
     }
     fn dock_pending_stamp(&self, id: &str) -> session_view::dock::DockPendingStamp {
+        if peek::peeking() { return session_view::dock::DockPendingStamp::Uncached }
         let pending = rune::Tracked::untracked(&self.pending);
         if pending.is_empty() {
             return session_view::dock::DockPendingStamp::Empty;
@@ -231,6 +235,7 @@ impl session_view::dock::DockHost for App {
         session_view::dock::DockPendingStamp::NonEmpty(h.finish())
     }
     fn dock_parent(&self, id: &str) -> Option<String> {
+        if peek::peeking() && !peek::server(self).is_some_and(|k| k == self.checkout.active_untracked().as_str()) { return peek::parked_parent(self, id) }
         self.session_untracked(id).and_then(|i| i.parent.as_deref().map(str::to_owned))
     }
     fn dock_session_label(&self, id: &str) -> Option<String> {
@@ -243,36 +248,45 @@ impl session_view::dock::DockHost for App {
         (!agent.is_empty()).then(|| opencode_kit::model::capitalize(agent))
     }
     fn dock_auto_accept(&self, session: &str) -> bool {
+        if peek::peeking() { return peek::auto_accept(self, session) }
         self.auto_accepts(session)
     }
     fn dock_permission_menu(&self, id: &str, trigger: El) -> El {
+        if peek::peeking() { return peek::permission_menu(id, trigger) }
         crate::permission::menu_button(self, id, trigger)
     }
     fn dock_automation_schedule(&self, trigger: &opencode_kit::model::AutomationTrigger) -> String {
         crate::automations::format::pending_trigger_label(trigger)
     }
     fn dock_reply_permission(&mut self, id: &str, decision: &str) {
+        if peek::peeking() { return peek::reply_permission(self, id, decision) }
         self.reply_permission(id, decision);
     }
     fn dock_submit_form(&mut self, id: &str) {
+        if peek::peeking() { return peek::submit_form(self, id) }
         self.submit_form(id);
     }
     fn dock_dismiss_form(&mut self, id: &str) {
+        if peek::peeking() { return peek::dismiss_form(self, id) }
         self.dismiss_form(id);
     }
     fn dock_save_secret(&mut self, req: session_view::dock::secret::SaveRequest, _tx: &mut Tx) {
+        if peek::peeking() { return peek::save_secret(self, req) }
         self.save_secret_form(req);
     }
     fn dock_jump(&mut self, tx: &mut Tx, id: &str) {
+        if peek::peeking() { return peek::jump(self, tx, id) }
         // The request's own session: a subagent's question jumps into that child session.
         let Some((session, link)) = self.pending.iter().find(|p| p.id() == id).and_then(|p| Some((p.session().to_owned(), p.tool()?.clone()))) else { return };
         let server = self.checkout.active_untracked().clone();
         crate::plugin_host::services::timeline_jump::jump_to_request(self, server, session, link, tx);
     }
     fn dock_waiting(&self, id: &str) -> bool {
+        if peek::peeking() { return peek::waits(self, id) }
         self.pending.iter().any(|p| p.id() == id)
     }
     fn dock_busy(&self, id: &str) -> bool {
+        if peek::peeking() { return peek::busy(self, id) }
         self.kernel
             .slots
             .get(&crate::permission::PERMISSION_SENT)
@@ -280,7 +294,7 @@ impl session_view::dock::DockHost for App {
             .busy(id)
     }
     fn dock_refocus(&self) -> bool {
-        self.subagent_page().is_none()
+        !peek::peeking() && self.subagent_page().is_none()
     }
     fn dock_dictation_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // A pending sequence owns its next stroke even if that stroke is plain text.
@@ -292,7 +306,23 @@ impl session_view::dock::DockHost for App {
         self.shortcut_without_dictation(ev, tx)
     }
     fn dock_server(&self) -> Option<&str> {
+        if peek::peeking() { return peek::server(self) }
         Some(self.checkout.active_untracked().as_str())
+    }
+    fn dock_session(&self) -> Option<&str> {
+        if peek::peeking() { peek::session(self) } else { <Self as session_view::TimelineHost>::active_session_id(self) }
+    }
+    fn dock_width(&self) -> f32 {
+        if peek::peeking() { peek::FACE_W } else { session_view::style::dock_w() }
+    }
+    fn dock_max_h(&self) -> Option<f32> {
+        if peek::peeking() { peek::max_h(self) } else { session_view::dock::question::default_max_h(self) }
+    }
+    fn dock_chrome(&self) -> session_view::dock::DockChrome {
+        if peek::peeking() { peek::CHROME } else { session_view::dock::DockChrome::FULL }
+    }
+    fn dock_face_transition(&self) -> Transition {
+        if peek::peeking() { peek::face_transition() } else { session_view::dock::face_transition(&self.diag.knobs) }
     }
 }
 
