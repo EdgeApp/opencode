@@ -203,6 +203,9 @@ fn push_section_stops(out: &mut Vec<FocusStop>, sec: &Section, shelf: bool) {
 }
 
 fn handle_panes_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods == Mods::default() && ev.key == Key::Right {
+        return super::request_peek::key_right(s, &super::cached_view(s).1, tx);
+    }
     if ev.mods != Mods::default() || !matches!(ev.key, Key::Home | Key::End | Key::Up | Key::Down) {
         return false;
     }

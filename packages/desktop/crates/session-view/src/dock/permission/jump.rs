@@ -19,9 +19,9 @@ pub(super) fn button<S: DockHost>(p: &Pal, bound: Rc<BoundRequest>, live: bool) 
     if !live {
         return b;
     }
-    b.on_press(move |s: &mut S, tx: &mut Tx| {
+    b.on_press(crate::dock::in_scope(move |s: &mut S, tx: &mut Tx| {
         if ops::perm_matches_bound(s, &bound) {
             s.dock_jump(tx, &bound.id);
         }
-    })
+    }))
 }

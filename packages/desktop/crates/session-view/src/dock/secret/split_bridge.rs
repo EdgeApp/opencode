@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use opencode_i18n::t;
 use opencode_kit::model::{ToolPayload, ToolStatus};
-use opencode_ui::virtual_key::with_prefixed_key;
+use opencode_ui::virtual_key::{with_prefixed_key, with_stack_key_parts};
 use rune::{El, Tracked, Tx, col, row, spacer, text};
 
 use crate::TimelineHost;
@@ -176,7 +176,7 @@ pub(super) fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     DEFERRED_DOCK.set(true);
     defer_load();
     let title = t!("settings.secrets.title");
-    let card = with_prefixed_key("secret-dock-", &form_id, |k| col().key(k))
+    let card = with_stack_key_parts(&[super::dock_prefix(), "-", &form_id], |k| col().key(k))
         .role("region").label_static(title).w_full().px(14.0).py(12.0)
         .radius(RADIUS).fill(composer_fill(p)).box_shadow(Pal::ring_out(p.bg_base)).elevate(p.raised)
         .child(placeholder_bar::<S>(p, title, LOAD_STATE.get()));
