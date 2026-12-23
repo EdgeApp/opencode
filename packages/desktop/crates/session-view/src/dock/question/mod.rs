@@ -340,8 +340,11 @@ impl Form {
     }
 }
 
+/// Visits the asking form: its id, session, fields and whether it carries its tool link.
+type AskingVisit<'a> = dyn FnMut(&str, &str, &[Field], bool) + 'a;
+
 #[inline(never)]
-fn with_asking_ops(s: &dyn ops::DockOps, f: &mut dyn FnMut(&str, &str, &[Field], bool)) {
+fn with_asking_ops(s: &dyn ops::DockOps, f: &mut AskingVisit<'_>) {
     let Some(active) = s.active_session_id() else { return };
     let (mut is_child, mut called) = (None, false);
     s.visit_dock_pending(active, &mut |p| {

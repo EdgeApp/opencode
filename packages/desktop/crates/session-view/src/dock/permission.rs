@@ -291,8 +291,7 @@ fn permission_card_frame(
     said: String,
     mut details: Option<El>,
     script: Option<El>,
-    source: Option<El>,
-    jump: Option<El>,
+    (source, jump): (Option<El>, Option<El>),
     (deny, approve): (El, El),
     fade: rune::Transition,
 ) -> El {
@@ -737,8 +736,7 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
         said,
         details,
         script,
-        source,
-        jump,
+        (source, jump),
         (deny, approve),
         face_transition(s.knobs()),
     );
