@@ -4283,6 +4283,96 @@
    }
   ]
  },
+ "sidebar_permission": {
+  "id": "per_fx0001",
+  "sessionID": "ses_fx0008aaaaaaaaaaaaaaaaaa",
+  "action": "bash",
+  "resources": [
+   "cargo test -p tile-cache eviction"
+  ],
+  "save": [
+   "cargo test -p tile-cache *"
+  ],
+  "metadata": {
+   "input": {
+    "command": "cargo test -p tile-cache eviction",
+    "description": "Run the eviction tests"
+   }
+  },
+  "source": {
+   "type": "tool",
+   "messageID": "msg_fx0008shell0000000000000",
+   "id": "call_shell_fx0008"
+  }
+ },
+ "sidebar_question": {
+  "id": "frm_fx0101",
+  "sessionID": "ses_fx0001aaaaaaaaaaaaaaaaaa",
+  "metadata": {
+   "kind": "question",
+   "tool": {
+    "messageID": "msg_001a162cb6dbc013fixture00",
+    "id": "call_question_reply"
+   }
+  },
+  "title": "",
+  "fields": [
+   {
+    "key": "q0",
+    "type": "string",
+    "title": "Reconnect",
+    "description": "Should the stream resume from the last event ID or replay the whole session?",
+    "custom": true,
+    "options": [
+     {
+      "value": "Resume",
+      "label": "Resume from the last event",
+      "description": "Send Last-Event-ID and pick up where the stream dropped."
+     },
+     {
+      "value": "Replay",
+      "label": "Replay the session",
+      "description": "Reload the transcript and rebuild state from scratch."
+     }
+    ]
+   }
+  ]
+ },
+ "sidebar_question_2": {
+  "id": "frm_fx0102",
+  "sessionID": "ses_fx0001aaaaaaaaaaaaaaaaaa",
+  "metadata": {
+   "kind": "question",
+   "tool": {
+    "messageID": "msg_001a162cb6dbc013fixture00",
+    "id": "call_question_reply"
+   }
+  },
+  "title": "",
+  "fields": [
+   {
+    "key": "q0",
+    "type": "string",
+    "title": "Retry limit",
+    "description": "How many times should it retry before showing the offline banner?",
+    "custom": true,
+    "options": [
+     {
+      "value": "3",
+      "label": "3 times"
+     },
+     {
+      "value": "5",
+      "label": "5 times"
+     },
+     {
+      "value": "Forever",
+      "label": "Keep retrying"
+     }
+    ]
+   }
+  ]
+ },
  "vcs": {
   "provider": "git",
   "branch": {

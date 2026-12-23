@@ -309,6 +309,7 @@ fn assistive_arrow_key(s: &App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || focused == crate::terminal::grid::SCREEN_KEY
             || focused == "settings-secret-value"
             || focused.starts_with("secret-dock-input-")
+            || focused.starts_with("pk-secret-dock-input-")
             || focused.starts_with("secret-input-")
             || tx.input_at_visual_edge(focused, true).is_some())
     {

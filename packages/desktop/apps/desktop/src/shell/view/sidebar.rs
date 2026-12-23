@@ -12,6 +12,7 @@ mod dock;
 pub(crate) mod list_stamp;
 mod peek_chrome;
 pub(crate) mod pinned_area;
+mod pinned_display;
 pub(crate) mod pins;
 pub(crate) mod project_head;
 pub(crate) mod row_motion;

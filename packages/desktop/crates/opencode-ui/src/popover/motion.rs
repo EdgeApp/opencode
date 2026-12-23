@@ -112,3 +112,27 @@ pub fn transition(k: &Knobs, side: Side, align: Align) -> Transition {
     let exit = if closes(k) { Spring::new(secs * 0.8, bounce) } else { Spring::NONE };
     Transition::asymmetric(open, close).springs(SpringPair::new(enter, exit))
 }
+
+/// [`transition`]'s entrance with an exit that always shrinks back toward the trigger along the
+/// way it came, in 80% of the entrance's time, whatever the Close knob says: for a popover that
+/// must never vanish from a screen that stays up. The commits that close it go with
+/// `tx.color_motion(Spring::NONE)`, never [`closing`].
+pub fn transition_shrinking(k: &Knobs, side: Side, align: Align) -> Transition {
+    if crate::style::settled_software() {
+        return Transition::none();
+    }
+    let (_, anchor) = toward_trigger(side, align);
+    let scale = k.get(&SCALE);
+    let open = match k.get(&OPEN) as usize {
+        1 => Transition::opacity(),
+        2 => Transition::scale_anchor(scale, anchor),
+        3 => {
+            let (way, d) = (toward_trigger(side, align).0, k.get(&DISTANCE));
+            Transition::offset(way.x * d, way.y * d).combined(Transition::opacity())
+        }
+        _ => Transition::identity(),
+    };
+    let (secs, bounce) = (k.get(&DURATION), k.get(&BOUNCE));
+    let enter = if opens(k) { Spring::new(secs, bounce) } else { Spring::NONE };
+    Transition::asymmetric(open, Transition::scale_anchor(scale, anchor)).springs(SpringPair::new(enter, Spring::new(secs * 0.8, bounce)))
+}
