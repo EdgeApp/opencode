@@ -52,6 +52,8 @@ pub(super) struct OptionsListParams<'a> {
     pub(super) live: bool,
     pub(super) active: Option<usize>,
     pub(super) header_tint: bool,
+    /// The face sits on its own card (the chat's dock), not bare on a popover's surface.
+    pub(super) framed: bool,
 }
 
 #[inline(never)]
@@ -63,7 +65,7 @@ pub(super) fn build_options_list(
 ) -> El {
     let n = params.list.len();
     let mut list_el = col()
-        .key(format!("q-options-{}", params.tab))
+        .key(crate::dock::scoped_key(&format!("q-options-{}", params.tab)).into_owned())
         .w_full()
         .gap(1.0)
         .role("listbox")
@@ -73,7 +75,7 @@ pub(super) fn build_options_list(
         .landmark_entry()
         .no_focus_ring();
     if let Some(idx) = params.active {
-        list_el = list_el.active_descendant(format!("q-opt-{idx}"));
+        list_el = list_el.active_descendant(crate::dock::scoped_key(&format!("q-opt-{idx}")).into_owned());
     }
     let mut answers = wire_list(list_el);
     for (i, (value, label, desc)) in params.list.iter().enumerate() {
@@ -89,6 +91,7 @@ pub(super) fn build_options_list(
             prev_picked,
             next_picked,
             desc.is_empty(),
+            params.framed,
         );
         let row_el = attach_option_content(
             base,
@@ -124,7 +127,7 @@ pub(super) fn body_card_layout(
     max: Option<f32>,
 ) -> ([f32; 4], f32, Option<f32>) {
     let footer_h = if !minimized && allow_custom {
-        rune::memo::layout_with("question-footer", |r| (r[3].round() + 8.0).max(FOOTER_H))
+        rune::memo::layout_with(&crate::dock::scoped_key("question-footer"), |r| (r[3].round() + 8.0).max(FOOTER_H))
             .unwrap_or(FOOTER_H)
     } else {
         FOOTER_H
@@ -238,7 +241,7 @@ pub(super) fn advance_button_face(p: &Pal, last: bool, live: bool) -> El {
     };
     let b = button(
         p,
-        "q-next",
+        &crate::dock::scoped_key("q-next"),
         advance_label,
         if last {
             Variant::Submit
@@ -268,7 +271,7 @@ pub(super) fn composer_footer_frame(
 ) -> El {
     let actions_el = row().key("q-actions").child(advance_btn);
     let base_footer = row()
-        .key("question-footer")
+        .key(crate::dock::scoped_key("question-footer").into_owned())
         .w_full()
         .mt(8.0)
         .transition(fade);
@@ -321,6 +324,7 @@ fn option_row(
     prev_picked: bool,
     next_picked: bool,
     single_line: bool,
+    framed: bool,
 ) -> El {
     let (top_r, bot_r) = (
         if picked && prev_picked { 0.0 } else { 6.0 },
@@ -329,7 +333,10 @@ fn option_row(
     let bg = match (picked, active) {
         (true, true) => flat(p.hover, p.layer2),
         (true, false) => p.layer2,
-        (false, true) => p.layer1,
+        // On its card (`bg-base`) the lit row is `layer-01`; bare on a popover, whose surface is
+        // `layer-01` itself, it takes the popover's lit row instead.
+        (false, true) if framed => p.layer1,
+        (false, true) => opencode_ui::popover::lit(p, true),
         (false, false) => Color::TRANSPARENT,
     };
     let r = row()
