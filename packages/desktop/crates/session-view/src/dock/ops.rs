@@ -106,8 +106,10 @@ impl<S: DockHost> DockOps for S {
     fn clock(&self) -> f64 {
         <S as TimelineHost>::clock(self)
     }
+    /// The session the dock shows requests for: the open one, or a popover's row
+    /// (`DockHost::dock_session`).
     fn active_session_id(&self) -> Option<&str> {
-        <S as TimelineHost>::active_session_id(self)
+        <S as DockHost>::dock_session(self)
     }
     fn set_question_modality(&mut self, f: &Form, m: InputModality) {
         question::set_modality_host(self, f, m);
@@ -145,6 +147,15 @@ pub(super) fn shown(s: &dyn DockOps) -> Option<String> {
 
 #[inline(never)]
 pub(super) fn morph(s: &mut dyn DockOps, tx: &mut Tx) {
+    // A popover's dock stands in no composer's place: its surface eases on its own spring, and
+    // the composer's keyboard focus stays where it is.
+    if super::scope() == super::DockScope::Peek {
+        tx.animated();
+        if shown(s).is_none() {
+            s.dock().clear_rendered();
+        }
+        return;
+    }
     // Requests arrive in a poll: selecting a curve alone leaves that commit unprompted.
     // Deliberately morph questions too; session-composer-region.tsx snaps that face only.
     tx.animated();
@@ -555,7 +566,7 @@ fn question_focus_on_morph(s: &mut dyn DockOps, from_composer: bool, tx: &mut Tx
             question::row_count(&f.fields[tab]),
             question::ensure_dock_mut(s.dock_mut(), &f).is_minimized(&f.id),
         );
-        if target == "q-input" {
+        if super::unscoped_key(&target) == "q-input" {
             question::step(
                 &mut question::ensure_dock_mut(s.dock_mut(), &f).state,
                 Event::ActiveOption(None),

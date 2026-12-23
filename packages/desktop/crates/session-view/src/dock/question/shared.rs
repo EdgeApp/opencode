@@ -8,10 +8,10 @@ use rune::{Anim, Color, Curve, Easing, El, KeyEvent, Shadow, Spring, TextEdit, T
 use rune_theme_opencode::icons as ic;
 
 use super::*;
-use crate::dock::face_transition;
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
 use crate::style::readable;
+use crate::dock::{in_scope, in_scope_edit, in_scope_flag, in_scope_key, scoped_key};
 
 pub(super) const QUESTION: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0);
 pub(super) const LABEL: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
@@ -33,16 +33,16 @@ pub(super) const MIN_H: f32 = 240.0;
 pub(super) const FOLD: Spring = Spring::new(0.3, 0.0);
 
 pub(super) fn dock_fade<S: DockHost>(s: &S) -> Transition {
-    if s.reduced_motion() { Transition::none() } else { face_transition(s.knobs()) }
+    if s.reduced_motion() { Transition::none() } else { s.dock_face_transition() }
 }
 
 pub(super) fn max_dock_h<S: DockHost>(s: &S) -> Option<f32> {
-    s.dock_pane_h().map(|h| (h - PANE_GAP).max(MIN_H))
+    s.dock_max_h()
 }
 
 /// Hidden-bar details scroller (`question-prompt.css:77-85`).
 pub(super) fn details_scroll(tab: usize, max: Option<f32>, outer: El, inner: El) -> El {
-    let d = crate::scroller::scroller(format!("q-details-{tab}")).hidden(outer, inner);
+    let d = crate::scroller::scroller(scoped_key(&format!("q-details-{tab}")).into_owned()).hidden(outer, inner);
     match max {
         Some(m) => d.max_h(((m - 120.0) * 0.45).max(48.0)),
         None => d,
@@ -55,16 +55,23 @@ pub(super) fn prompt_text(p: &Pal, prompt: &str, max_lines: Option<usize>) -> El
 }
 
 pub(super) fn options_scroll<S: DockHost>(s: &S, form_id: &str, tab: usize, outer: El, answers: El) -> El {
-    crate::scroller::scroller(format!("q-scroll-{form_id}-{tab}")).hidden(outer.transition(dock_fade(s)), answers)
+    crate::scroller::scroller(scoped_key(&format!("q-scroll-{form_id}-{tab}")).into_owned()).hidden(outer.transition(dock_fade(s)), answers)
 }
 
 #[inline(never)]
-fn wrap_body_card_inner(p: &Pal, fade: Transition, header: El, options: Option<El>, extra: Option<El>, layout: ([f32; 4], f32, Option<f32>)) -> El {
-    let (pad, gap, max_h) = layout;
+fn wrap_body_card_inner(p: &Pal, fade: Transition, header: El, options: Option<El>, extra: Option<El>, layout: ([f32; 4], f32, Option<f32>), framed: bool) -> El {
+    let (mut pad, gap, max_h) = layout;
+    // Bare in a popover, the face's text shares the popover's left edge: the popover's padding
+    // stands in for the card's sides.
+    if !framed {
+        (pad[1], pad[3]) = (0.0, 0.0);
+    }
     let body = col()
-        .key("question").w_full().pt(pad[0]).pr(pad[1]).pb(pad[2]).pl(pad[3]).gap(gap)
-        .radius(crate::composer::RADIUS).fill(p.bg_base).transition(fade)
-        .child(header).children(options).children(extra).elevate(p.raised);
+        .key(scoped_key("question").into_owned()).w_full().pt(pad[0]).pr(pad[1]).pb(pad[2]).pl(pad[3]).gap(gap)
+        .transition(fade)
+        .child(header).children(options).children(extra);
+    // A popover that is itself the card draws the face bare (`DockChrome::framed`).
+    let body = if framed { body.radius(crate::composer::RADIUS).fill(p.bg_base).elevate(p.raised) } else { body };
     match max_h { Some(m) => body.max_h(m), None => body }
 }
 
@@ -72,7 +79,7 @@ fn wrap_body_card_inner(p: &Pal, fade: Transition, header: El, options: Option<E
 pub(super) fn wrap_body_card<S: DockHost>(
     s: &S, p: &Pal, header: El, options: Option<El>, extra: Option<El>, pad: [f32; 4], gap: f32, max_h: Option<f32>,
 ) -> El {
-    wrap_body_card_inner(p, dock_fade(s), header, options, extra, (pad, gap, max_h))
+    wrap_body_card_inner(p, dock_fade(s), header, options, extra, (pad, gap, max_h), s.dock_chrome().framed)
 }
 
 pub(super) fn set_modality<S: DockHost>(s: &mut S, f: &Form, m: InputModality) {
@@ -224,9 +231,9 @@ pub(super) fn initial_focus_for(d: &Dock, form_id: &str, fields: &[Field]) -> St
     let field = &fields[tab];
     let n = row_count(field);
     if n == 0 || (!d.custom.is_empty() && d.custom_on(&format!("{form_id}/{}", field.key)) && has_typed_text_for(d, form_id, &field.key, false)) {
-        "q-input".to_owned()
+        scoped_key("q-input").into_owned()
     } else {
-        format!("q-options-{tab}")
+        scoped_key(&format!("q-options-{tab}")).into_owned()
     }
 }
 
@@ -261,7 +268,7 @@ pub(super) fn attach_option_content(base: El, p: &Pal, opt: OptionContent<'_>) -
         .key("main").grow(1.0).shrink().gap(opt.gap)
         .child(text(opt.label.to_owned()).key("label").dir(rune::Direction::Auto).font(LABEL).color(p.text).wrap_anywhere())
         .children((!opt.desc.is_empty()).then(|| text(opt.desc.to_owned()).key("description").dir(rune::Direction::Auto).font(DESC).color(p.muted).wrap_anywhere()));
-    let base = base.key(format!("q-opt-{}", opt.idx))
+    let base = base.key(scoped_key(&format!("q-opt-{}", opt.idx)).into_owned())
         .role(opt.role)
         .label(opt.label.to_owned())
         .checked(opt.picked);
@@ -286,7 +293,7 @@ pub(super) struct CustomInputSpec<S> {
 #[inline(never)]
 fn custom_input_face(p: &Pal, edit: &TextEdit, spellcheck: bool, font: TextStyle, label: &'static str, inks: (Color, Color)) -> El {
     crate::style::field(edit, font)
-        .key("q-input")
+        .key(scoped_key("q-input").into_owned())
         .spellcheck(spellcheck)
         .label(label)
         .landmark_entry()
@@ -316,27 +323,27 @@ pub(super) fn build_custom_input<S: DockHost>(s: &S, p: &Pal, f: &Form, bound: &
             std::rc::Rc::clone(bound),
         );
         input = input
-            .on_edit_opt(move |s: &mut S| {
+            .on_edit_opt(in_scope_edit(move |s: &mut S| {
                 if !asking_matches(s, &b_edit) {
                     return None;
                 }
                 Some(s.dock_mut().typed_mut(&id, &field_key))
-            })
-            .on_focus_change(move |s: &mut S, focused: bool, _tx: &mut Tx| {
+            }))
+            .on_focus_change(in_scope_flag(move |s: &mut S, focused: bool, _tx: &mut Tx| {
                 if focused && let Some(f) = asking_for(s, &b_focus) {
                     s.composer_edit_mut().focused = false;
                     on_focus(s, &f, place(s, &f).0);
                 }
-            })
-            .on_input_change(move |s: &mut S, _| {
+            }))
+            .on_input_change(in_scope(move |s: &mut S, _: &mut Tx| {
                 if let Some(f) = asking_for(s, &b_change) {
                     on_change(s, &f, place(s, &f).0);
                 }
-            })
-            .on_input_key(move |s: &mut S, ev, tx| {
+            }))
+            .on_input_key(in_scope_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
                 let Some(f) = asking_for(s, &b_key) else { return false };
                 s.dock_dictation_key(ev, tx) || on_key(s, f, ev, tx)
-            });
+            }));
     } else {
         input = input.disabled(true).focusable(false);
     }
@@ -345,7 +352,7 @@ pub(super) fn build_custom_input<S: DockHost>(s: &S, p: &Pal, f: &Form, bound: &
     // Size to content up to 6 lines (`w_full()`, not `.grow(1.0)`): a vertical scrollport with
     // `.grow(1.0)` sets `flex-basis: 0` on its inner viewport inside `wrap_scroll_area`, which
     // collapses the field to its 1-line `min_h`.
-    crate::scroller::scroller(format!("q-input-scroll-{tab}"))
+    crate::scroller::scroller(scoped_key(&format!("q-input-scroll-{tab}")).into_owned())
         .build::<S>(p, col().w_full().min_w(0.0).min_h(line_h).max_h(max_h), input)
 }
 
@@ -363,13 +370,14 @@ pub(super) enum ProgressMode {
 /// Evaluates whether the actual rendered question dock card is narrower than `min_w`.
 /// Queries `question` (or `composer` on the first frame before `question` lays out) via a
 /// threshold predicate so pane drags only invalidate memos on threshold crossings.
-pub(super) fn dock_narrower_than(min_w: f32) -> bool {
+pub(super) fn dock_narrower_than(min_w: f32, dock_w: f32) -> bool {
     let pred = move |r: [f32; 4]| (r[2] > 0.0).then_some(r[2] < min_w);
-    rune::memo::layout_with("question", pred)
+    let peek = crate::dock::scope() == crate::dock::DockScope::Peek;
+    rune::memo::layout_with(&scoped_key("question"), pred)
         .flatten()
-        .or_else(|| rune::memo::layout_with("composer", pred).flatten())
+        .or_else(|| if peek { None } else { rune::memo::layout_with("composer", pred).flatten() })
         .unwrap_or_else(|| {
-            let est = if crate::style::narrow() { crate::style::dock_w().min(360.0) } else { crate::style::dock_w() };
+            let est = if crate::style::narrow() { dock_w.min(360.0) } else { dock_w };
             est < min_w
         })
 }
@@ -392,8 +400,8 @@ pub(super) fn progress_w(total: usize, mode: ProgressMode) -> f32 {
 
 /// Whether `total` questions should use the compact stepper instead of individual dashes, given
 /// `other_w` (card padding + header gap + sibling buttons + minimum readable prompt/title width).
-pub(super) fn use_compact_progress(total: usize, other_w: f32) -> bool {
-    total > MAX_PROGRESS_DASHES || dock_narrower_than(other_w + progress_w(total, ProgressMode::Dashes))
+pub(super) fn use_compact_progress(total: usize, other_w: f32, dock_w: f32) -> bool {
+    total > MAX_PROGRESS_DASHES || dock_narrower_than(other_w + progress_w(total, ProgressMode::Dashes), dock_w)
 }
 
 #[inline(never)]
@@ -412,7 +420,7 @@ fn progress_step_btn<S: DockHost>(p: &Pal, bound: &std::rc::Rc<BoundRequest>, ke
     match target {
         Some(target) => {
             let bound = std::rc::Rc::clone(bound);
-            b.on_press(move |s: &mut S, tx: &mut Tx| if let Some(f) = asking_for(s, &bound) { s.dock().note_interacted(&f.id); jump(s, &f, target, tx); })
+            b.on_press(in_scope(move |s: &mut S, tx: &mut Tx| if let Some(f) = asking_for(s, &bound) { s.dock().note_interacted(&f.id); jump(s, &f, target, tx); }))
         }
         None => b,
     }
@@ -459,7 +467,7 @@ pub(super) fn progress<S: DockHost>(s: &S, p: &Pal, f: &Form, bound: &std::rc::R
         let seg = dash_segment_face(p, i, color, live, active);
         if live {
             let bound = std::rc::Rc::clone(bound);
-            seg.on_press(move |s: &mut S, tx: &mut Tx| if let Some(f) = asking_for(s, &bound) { jump(s, &f, i, tx) })
+            seg.on_press(in_scope(move |s: &mut S, tx: &mut Tx| if let Some(f) = asking_for(s, &bound) { jump(s, &f, i, tx) }))
         } else {
             seg
         }

@@ -37,6 +37,8 @@ pub(crate) struct PinActions<'a> {
     pub(crate) actions: &'a [RowAction],
     pub(crate) always_show: bool,
     pub(crate) hover_none: bool,
+    /// What the session waits on: the bar leads with the request popover's button.
+    pub(crate) waiting: Option<crate::shell::navigation::request_peek::Asked>,
 }
 
 /// One pinned row's details: its design under no project or server heading, what its second line
@@ -115,6 +117,7 @@ impl<'a> PinDetails<'a> {
                 unread: a.unread,
                 hideable: self.hideable,
                 unhide: false,
+                waiting: a.waiting.clone(),
             };
             let count = visible_action_count(&target, a.actions);
             if count == 0 {

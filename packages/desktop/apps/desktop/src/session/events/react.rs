@@ -582,6 +582,7 @@ impl App {
                     .slots
                     .get_mut(&crate::question::QUESTION)
                     .forget(rid);
+                crate::shell::navigation::request_peek::forget(self, rid);
                 self.remove_permission_sent(rid);
                 false
             }
