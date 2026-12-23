@@ -35,6 +35,7 @@ pub(crate) mod session_peer;
 pub mod store;
 pub(crate) mod tabs;
 pub mod timeline;
+pub(crate) mod timeline_jump;
 pub(crate) mod ui;
 mod ui_bindings;
 #[cfg(not(target_arch = "wasm32"))]
