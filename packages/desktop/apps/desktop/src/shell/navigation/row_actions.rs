@@ -53,10 +53,12 @@ pub(crate) struct ActionRow<'a> {
     pub hideable: bool,
     /// In the Hidden section: Hide's button shows it again instead.
     pub unhide: bool,
+    /// What the row waits on: its bar leads with the request popover's button.
+    pub waiting: Option<super::request_peek::Asked>,
 }
 
 impl<'a> ActionRow<'a> {
-    pub(super) fn of(sr: &'a SessionRow) -> Self {
+    pub(super) fn of(sr: &'a SessionRow, waiting: Option<super::request_peek::Asked>) -> Self {
         Self {
             server: &sr.session.server,
             id: sr.session.id.as_str(),
@@ -66,6 +68,7 @@ impl<'a> ActionRow<'a> {
             unread: sr.status == Status::Unread,
             hideable: !sr.archived && !sr.session.archived,
             unhide: ArchiveAction::for_row(sr) == ArchiveAction::ShowAgain,
+            waiting,
         }
     }
 }
@@ -77,8 +80,10 @@ fn action_visible(row: &ActionRow<'_>, act: RowAction) -> bool {
     }
 }
 
+/// The request button joins only a bar that already shows a [`RowAction`].
 pub(crate) fn visible_action_count(row: &ActionRow<'_>, actions: &[RowAction]) -> usize {
-    actions.iter().filter(|&&a| action_visible(row, a)).count()
+    let n = actions.iter().filter(|&&a| action_visible(row, a)).count();
+    n + usize::from(n > 0 && row.waiting.is_some())
 }
 
 pub(crate) fn actions_clear(count: usize) -> f32 {
@@ -173,10 +178,10 @@ pub(crate) fn apply_hide(s: &mut App, server: &opencode_kit::servers::ServerKey,
     true
 }
 
-pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], always_show: bool, lane_h: f32) -> Option<El> {
+pub(super) fn inline_actions(p: &Pal, target: &ActionRow<'_>, actions: &[RowAction], always_show: bool, lane_h: f32) -> Option<El> {
     // Pin out of flow at the end of the first line, the last button centred on the status column,
     // so 22 pt buttons never grow the row or move the columns they cover.
-    let pinned = action_bar(p, &ActionRow::of(sr), actions)?.pin(None, Some((lane_h - ACTION_BTN) * 0.5), Some(-STATUS_OVERHANG), None);
+    let pinned = action_bar(p, target, actions)?.pin(None, Some((lane_h - ACTION_BTN) * 0.5), Some(-STATUS_OVERHANG), None);
     Some(if always_show { pinned } else { pinned.group_opacity(0.0, 1.0) })
 }
 
@@ -184,6 +189,10 @@ pub(super) fn inline_actions(p: &Pal, sr: &SessionRow, actions: &[RowAction], al
 pub(crate) fn action_bar(p: &Pal, target: &ActionRow<'_>, actions: &[RowAction]) -> Option<El> {
     let mut bar = row().key("nav-actions").gap(ACTION_GAP).center_y();
     let mut count = 0usize;
+    let request = target.waiting.as_ref().filter(|_| actions.iter().any(|&a| action_visible(target, a)));
+    if let Some(asked) = request {
+        bar = bar.child(request_button(p, asked));
+    }
     for &act in actions {
         if !action_visible(target, act) {
             continue;
@@ -245,6 +254,28 @@ pub(crate) fn action_bar(p: &Pal, target: &ActionRow<'_>, actions: &[RowAction])
         bar = bar.child(btn);
     }
     (count > 0).then_some(bar)
+}
+
+/// The bar's leading button on a waiting row: the status target's dot and label, which the bar
+/// covers, toggling the request popover.
+fn request_button(p: &Pal, asked: &super::request_peek::Asked) -> El {
+    use session_view::style::{DOT, Dot, status_dot};
+    let label = asked.kind.label();
+    let row = asked.row.clone();
+    el().key(["nav-act-request-", asked.row.key_tail()].concat())
+        .role("button")
+        .label_static(label)
+        .help(label)
+        .expanded(asked.open)
+        .focusable(true)
+        .size(ACTION_BTN, ACTION_BTN)
+        .radius(4.0)
+        .center()
+        .focus_inset(p)
+        .fill(if asked.open { p.layer2 } else { rune::Color::TRANSPARENT })
+        .hover(p.layer2)
+        .on_press(move |s: &mut App, tx: &mut Tx| super::request_peek::press(s, &row, tx))
+        .child(status_dot(p, Dot::Attention, DOT))
 }
 
 #[allow(clippy::too_many_arguments)]

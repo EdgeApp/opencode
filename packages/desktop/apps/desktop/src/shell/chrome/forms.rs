@@ -229,6 +229,7 @@ impl App {
         if self.kernel.slots.try_untracked(&crate::question::QUESTION).is_some_and(|d| d.has_request(id)) {
             self.kernel.slots.get_mut(&crate::question::QUESTION).forget(id);
         }
+        crate::shell::navigation::request_peek::forget(self, id);
         self.remove_permission_sent(id);
         crate::notifications::answered(self, id);
     }

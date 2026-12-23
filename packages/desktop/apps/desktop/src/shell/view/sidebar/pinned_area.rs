@@ -11,6 +11,8 @@ use super::*;
 use crate::popup::{self, Item, Menu, MenuButton as _};
 use crate::session::meta::status::MarksSnapshot;
 use crate::session_menu::{Spot, Target, preferences};
+use super::pinned_display::resolve_session;
+use crate::shell::navigation::request_peek;
 use opencode_ui::virtual_key::{with_prefixed_key, with_stack_key_parts};
 use crate::shell::navigation::pin_drag::{self, PinDrag};
 use crate::shell::navigation::row::{PinActions, PinDetails, PinTitle};
@@ -306,41 +308,6 @@ pub(crate) fn horizontal(s: &App, p: &Pal) -> Option<El> {
     Some(bar.child(sep("pinned-sep-end")))
 }
 
-struct SessionDisplay<'a> {
-    title: String,
-    project: Option<&'a model::Project>,
-    status: Option<TabItemStatus>,
-    muted: bool,
-    active: bool,
-    shortcut: Option<usize>,
-}
-
-fn resolve_session<'a>(s: &'a App, r: &PinRef, nav_order: &[&str], tabs: &pins::TabIndex<'a>, marks: Option<&MarksSnapshot<'_>>) -> SessionDisplay<'a> {
-    let tab = tabs.get(r);
-    let info = (r.server == *crate::servers::runtime::active(s)).then(|| s.session_untracked(&r.session_id)).flatten();
-    let closed = s.gestures.closed.entries().find(|c| c.tab.is(&r.server, &r.session_id));
-    let raw_title = info
-        .map(|i| &*i.title)
-        .or_else(|| tab.map(|t| t.title.as_str()))
-        .or_else(|| closed.map(|c| c.tab.title.as_str()))
-        .unwrap_or("");
-    let title = crate::tabs::tab_title(raw_title);
-    let project = info
-        .and_then(|i| s.project_for_session(i))
-        .or_else(|| tab.and_then(|t| crate::view::tab_strip::face(s, t).project))
-        .or_else(|| s.checkout.project(&r.server, &r.session_id));
-    let status = pins::status_of_tab(s, r, tab, marks).map(|st| match st {
-        crate::TabStatus::Busy => TabItemStatus::Busy,
-        crate::TabStatus::Attention => TabItemStatus::Attention,
-        crate::TabStatus::Unread => TabItemStatus::Unread,
-        crate::TabStatus::Failed => TabItemStatus::Failed,
-    });
-    let muted = preferences::muted(&r.server, &r.session_id);
-    let active = pins::is_current(s, r);
-    let shortcut = nav_order.iter().take(SHORTCUT_LIMIT).position(|u| pins::uid_eq(r, u)).map(|i| i + 1);
-    SessionDisplay { title, project, status, muted, active, shortcut }
-}
-
 fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: VerticalPinCtx<'_>) -> El {
     let d = resolve_session(s, r, nav_order, ctx.tabs, ctx.marks);
     let target = Target::on(&r.server, &r.session_id, Spot::Row);
@@ -357,14 +324,24 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
     // The project's tile leads the row unless its name is shown, as on every other row; a
     // shortcut hint still takes the tile's place.
     let leads = details.design.tile() || (ctx.show_hints && d.shortcut.is_some());
+    // An Attention dot says waiting, not on what: the session's open requests do.
+    let waiting = (d.status == Some(TabItemStatus::Attention)).then(|| request_peek::waiting_of(s, &r.server, &r.session_id)).flatten();
+    let peek_open = waiting.is_some()
+        && with_stack_key_parts(&["pin-", r.server.as_str(), "\0", r.session_id.as_str()], |k| request_peek::open_at(s, k));
     let build_row = |editing: Option<El>| {
+        let anchor = with_stack_key_parts(&["pin-", r.server.as_str(), "\0", r.session_id.as_str()], |k| k.to_owned());
+        let peek_row = request_peek::PeekRow::new(&anchor, &r.server, &r.session_id, &d.title, d.project.map_or("", |pr| pr.name.as_str()));
+        let asked = waiting.map(|kind| request_peek::Asked { kind, row: peek_row.clone(), open: peek_open });
         let not_editing = editing.is_none();
         let show_draft = has_draft && not_editing;
         let avatar = crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, ctx.show_hints);
         let mark = match d.status {
             Some(TabItemStatus::Busy) => Some(session_view::style::tab_busy_glyph(&crate::palette::kit(p), 14.0)),
             _ if d.muted => Some(super::pins::muted_mark(p)),
-            Some(TabItemStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
+            Some(TabItemStatus::Attention) => Some(match &asked {
+                Some(a) => request_peek::status_target(p, a.row.clone(), a.kind, a.open, status_dot(p, Dot::Attention, DOT)),
+                None => status_dot(p, Dot::Attention, DOT),
+            }),
             Some(TabItemStatus::Unread) if !d.active => Some(status_dot(p, Dot::Unread, DOT)),
             Some(TabItemStatus::Failed) if !d.active => Some(status_dot(p, Dot::Failed, DOT)),
             _ => None,
@@ -401,6 +378,11 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
                 }
                 pins::open_pin(s, &pin_click, tx);
             })
+            .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+                if !request_peek::hover(s, &peek_row, inside, waiting.is_some(), tx) {
+                    tx.live_only();
+                }
+            })
             // A middle click unpins it and closes its tab (`onMiddleClick`, opencode#66265).
             .closable_tab(move |s: &mut App, tx: &mut Tx| pins::close(s, &pin_close, tx))
             .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
@@ -415,7 +397,7 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
         }
         let draft = show_draft.then(|| el().key("draft-badge").size(16.0, 16.0).center().child(super::pins::draft_mark(p)));
         let pin_actions = drag_uid.as_deref().filter(|_| !ctx.actions.is_empty()).map(|uid| PinActions {
-            server: &r.server, id: &r.session_id, uid, unread: d.status == Some(TabItemStatus::Unread), actions: ctx.actions, always_show: marked || ctx.hover_none, hover_none: ctx.hover_none,
+            server: &r.server, id: &r.session_id, uid, unread: d.status == Some(TabItemStatus::Unread), actions: ctx.actions, always_show: marked || ctx.hover_none, hover_none: ctx.hover_none, waiting: asked.clone(),
         });
         let item = details.lay_out(p, item, title, draft, mark, highlighted, pin_actions.as_ref());
         match drag_uid {
@@ -448,7 +430,7 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
             ctx.show_hints,
         ),
         (d.title.as_str(), project_key, drag_offset.to_bits(), drag_lifted),
-        (&details, leads, ctx.hover_none, ctx.actions),
+        (&details, leads, ctx.hover_none, ctx.actions, waiting, peek_open),
     )
         .hash(&mut h);
     with_stack_key_parts(&["pin-", r.server.as_str(), "\0", r.session_id.as_str()], |k| {

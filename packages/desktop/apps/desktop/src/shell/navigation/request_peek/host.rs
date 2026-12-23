@@ -1,0 +1,270 @@
+//! The popover's side of `App`'s `DockHost` (`shell/view/composer.rs`): while the dock's face
+//! runs in [`DockScope::Peek`] its calls read the popover's own `Dock` and the row's session,
+//! on the row's server, parked or not. The chat's dock keeps today's answers.
+
+use std::ops::ControlFlow;
+
+use opencode_kit::model::{Pending, SessionInfo};
+use opencode_kit::servers::ServerKey;
+use rune::{El, Transition, Tx};
+use session_view::dock::{Dock, DockChrome, DockScope, scope, with_scope};
+
+use super::{PEEK, PEEK_DOCK, PeekRow, shown};
+use crate::App;
+use crate::question::reply::Action;
+
+/// The popover's face lays out 420 pt less its 12 pt padding on each side.
+pub(crate) const FACE_W: f32 = 396.0;
+/// The popover's header (12 pt padding, project and title lines, a divider) and footer (a
+/// divider, the 28 pt buttons, 12 pt padding) around the face.
+const CHROME_H: f32 = 124.0;
+
+/// Whether the dock call running now is the popover's.
+#[inline]
+pub(crate) fn peeking() -> bool {
+    scope() == DockScope::Peek
+}
+
+pub(crate) fn is_active(s: &App, server: &ServerKey) -> bool {
+    server == crate::servers::runtime::active(s)
+}
+
+pub(crate) fn dock(s: &App) -> &Dock {
+    if peeking() { s.kernel.slots.get(&PEEK_DOCK) } else { s.kernel.slots.get(&crate::question::QUESTION) }
+}
+
+pub(crate) fn dock_mut(s: &mut App) -> &mut Dock {
+    if peeking() { s.kernel.slots.get_mut(&PEEK_DOCK) } else { s.kernel.slots.get_mut(&crate::question::QUESTION) }
+}
+
+fn peek_row(s: &App) -> Option<&PeekRow> {
+    shown(s).map(|o| &o.row)
+}
+
+pub(crate) fn shown_row(s: &App) -> Option<PeekRow> {
+    peek_row(s).cloned()
+}
+
+pub(crate) fn session(s: &App) -> Option<&str> {
+    peek_row(s).map(|r| &*r.session)
+}
+
+pub(crate) fn server(s: &App) -> Option<&str> {
+    peek_row(s).map(|r| r.server.as_str())
+}
+
+/// The root of `id` among a parked server's sessions.
+fn root_in<'a>(sessions: &'a [SessionInfo], id: &'a str) -> &'a str {
+    let mut cur = id;
+    for _ in 0..64 {
+        match sessions.iter().find(|i| &*i.id == cur).and_then(|i| i.parent.as_deref()) {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    cur
+}
+
+/// Visits the open requests in `session`'s family on `server`, as `App::pending_for` lists them
+/// on the window's own server.
+pub(crate) fn visit_pending(s: &App, server: &ServerKey, session: &str, f: &mut dyn FnMut(&Pending) -> ControlFlow<()>) {
+    if is_active(s, server) {
+        for p in s.pending_for(session) {
+            if f(p).is_break() {
+                return;
+            }
+        }
+        return;
+    }
+    let _ = s.checkout.with_parked_nav(server, |link, _, _, _, _| {
+        link.with_nav_data(|_, sessions, _, _, _, pending, _, _| {
+            let root = root_in(sessions, session);
+            for p in pending.iter().filter(|p| root_in(sessions, p.session()) == root) {
+                if f(p).is_break() {
+                    return;
+                }
+            }
+        })
+    });
+}
+
+/// The popover row's open requests.
+pub(crate) fn pending(s: &App, id: &str) -> Vec<Pending> {
+    let Some(server) = peek_row(s).map(|r| r.server.clone()) else { return Vec::new() };
+    let mut out = Vec::new();
+    visit_pending(s, &server, id, &mut |p| {
+        out.push(p.clone());
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+pub(crate) fn visit(s: &App, id: &str, f: &mut dyn FnMut(&Pending) -> ControlFlow<()>) {
+    if let Some(server) = peek_row(s).map(|r| r.server.clone()) {
+        visit_pending(s, &server, id, f);
+    }
+}
+
+/// Whether `row` still waits on something the popover can show (`.0`), and the sessions in
+/// its family whose requests the sidebar knows only by id (`.1`), to read.
+pub(crate) fn waiting(s: &App, row: &PeekRow) -> (bool, Vec<String>) {
+    let mut bodies = Vec::new();
+    visit_pending(s, &row.server, &row.session, &mut |p| {
+        let answered = matches!(p, Pending::Permission { .. }) && busy_on(s, &row.server, p.id());
+        if !answered {
+            bodies.push(p.id().to_owned());
+        }
+        ControlFlow::Continue(())
+    });
+    let mut missing = Vec::new();
+    let mut note = |requests: &std::collections::HashSet<(String, String)>, root_of: &dyn Fn(&str) -> String| {
+        let root = root_of(&row.session);
+        for (session, id) in requests {
+            if !bodies.iter().any(|b| b == id) && root_of(session) == root && !busy_on(s, &row.server, id) && !missing.contains(session) {
+                missing.push(session.clone());
+            }
+        }
+    };
+    if is_active(s, &row.server) {
+        note(rune::Tracked::untracked(&s.requests), &|id| s.root_of(id).to_owned());
+    } else {
+        let _ = s.checkout.with_parked_nav(&row.server, |link, _, _, _, _| {
+            link.with_nav_data(|_, sessions, _, _, requests, _, _, _| note(requests, &|id| root_in(sessions, id).to_owned()))
+        });
+    }
+    (!bodies.is_empty(), missing)
+}
+
+fn busy_on(s: &App, server: &ServerKey, id: &str) -> bool {
+    s.kernel.slots.untracked(&crate::permission::PERMISSION_SENT).for_server(server).busy(id)
+}
+
+pub(crate) fn busy(s: &App, id: &str) -> bool {
+    peek_row(s).is_some_and(|r| busy_on(s, &r.server, id))
+}
+
+pub(crate) fn waits(s: &App, id: &str) -> bool {
+    let Some(r) = peek_row(s) else { return false };
+    let mut found = false;
+    visit_pending(s, &r.server, &r.session, &mut |p| {
+        found = p.id() == id;
+        if found { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    found
+}
+
+/// A session on a parked server, for its parent and its label.
+pub(crate) fn parked_parent(s: &App, id: &str) -> Option<String> {
+    let server = peek_row(s)?.server.clone();
+    s.checkout
+        .with_parked_nav(&server, |link, _, _, _, _| {
+            link.with_nav_data(|_, sessions, _, _, _, _, _, _| sessions.iter().find(|i| &*i.id == id).and_then(|i| i.parent.as_deref().map(str::to_owned)))
+        })
+        .flatten()
+        .flatten()
+}
+
+/// Runs `f` on the popover row's server: in place for the window's own, else checked out.
+fn on_server(s: &mut App, f: impl FnOnce(&mut App)) {
+    let Some(server) = peek_row(s).map(|r| r.server.clone()) else { return };
+    if is_active(s, &server) {
+        f(s);
+    } else {
+        let _ = crate::servers::runtime::with_server(s, &server, f);
+    }
+}
+
+pub(crate) fn reply_permission(s: &mut App, id: &str, decision: &str) {
+    on_server(s, |s| s.reply_permission(id, decision));
+}
+
+/// Sends the popover's answer to form `id`, read from the popover's own Dock (never the chat's,
+/// which `App::submit_form` reads).
+pub(crate) fn submit_form(s: &mut App, id: &str) {
+    let fields = pending(s, session(s).unwrap_or_default())
+        .into_iter()
+        .find_map(|p| match p {
+            Pending::Form { id: fid, fields, .. } if fid == id => Some(fields),
+            _ => None,
+        });
+    let Some(answer) = fields.and_then(|fields| s.kernel.slots.get(&PEEK_DOCK).answer(id, &fields)) else {
+        crate::status_toast::say(s, "Answer the questions first", "");
+        return;
+    };
+    on_server(s, |s| s.send_form(id, Action::Reply(answer)));
+}
+
+pub(crate) fn dismiss_form(s: &mut App, id: &str) {
+    on_server(s, |s| s.send_form(id, Action::Dismiss));
+}
+
+pub(crate) fn save_secret(s: &mut App, req: session_view::dock::secret::SaveRequest) {
+    on_server(s, |s| s.save_secret_form(req));
+}
+
+pub(crate) fn auto_accept(s: &App, session: &str) -> bool {
+    peek_row(s).is_some_and(|r| is_active(s, &r.server)) && s.auto_accepts(session)
+}
+
+/// The tallest the face gets: 70% of the window less the popover's header and footer.
+pub(crate) fn max_h(s: &App) -> Option<f32> {
+    let h = s.kernel.slots.try_untracked(&PEEK).map_or(0.0, |p| p.window_h.get());
+    (h > 0.0).then(|| (h * 0.7 - CHROME_H).max(120.0))
+}
+
+pub(crate) fn note_slide_drawn(s: &App) {
+    if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
+        p.slide_drawn.set(true);
+    }
+}
+
+pub(crate) fn note_window_h(s: &App, h: f32) {
+    if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
+        p.window_h.set(h);
+    }
+}
+
+/// The popover is the card: its face draws bare, without the fold, and with Jump in the footer.
+pub(crate) const CHROME: DockChrome = DockChrome { framed: false, fold: false, jump: false };
+
+/// The face has no motion of its own in the popover: its body cross-fades (`view.rs`).
+pub(crate) fn face_transition() -> Transition {
+    Transition::none()
+}
+
+/// The approval's split menu, for the popover: its pick answers on the row's server.
+pub(crate) fn permission_menu(id: &str, trigger: El) -> El {
+    use crate::popup::{Align, Item, Menu, MenuButton};
+    const KEY: &str = "pk-perm-options";
+    let id = id.to_owned();
+    trigger.key(KEY).menu_button(KEY, move |s: &mut App, tx: &mut Tx| {
+        let menu = Menu::new(opencode_i18n::t!("rune.permission.options"))
+            .item(Item::new("once", opencode_i18n::t!("ui.permission.allowOnce")))
+            .above()
+            .align(Align::End)
+            .gap(6.0);
+        let id = id.clone();
+        crate::popup::open_drawn(s, menu, KEY, tx, move |s: &mut App, picked, tx| {
+            if let Some(decision) = picked {
+                with_scope(DockScope::Peek, || session_view::dock::permission::decide(s, &id, decision, tx));
+            }
+        });
+    })
+}
+
+/// Jump to the asking message: the popover closes on its exit path and the row's server shows
+/// the request's message.
+pub(crate) fn jump(s: &mut App, tx: &mut Tx, id: &str) {
+    let Some(r) = peek_row(s).cloned() else { return };
+    let mut found = None;
+    visit_pending(s, &r.server, &r.session, &mut |p| {
+        if p.id() == id {
+            found = p.tool().map(|link| (p.session().to_owned(), link.clone()));
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    let Some((session, link)) = found else { return };
+    super::close(s, tx);
+    crate::plugin_host::services::timeline_jump::jump_to_request(s, r.server, session, link, tx);
+}

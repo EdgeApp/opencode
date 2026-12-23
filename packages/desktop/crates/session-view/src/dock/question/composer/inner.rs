@@ -63,7 +63,7 @@ pub(super) fn build_options_list(
 ) -> El {
     let n = params.list.len();
     let mut list_el = col()
-        .key(format!("q-options-{}", params.tab))
+        .key(crate::dock::scoped_key(&format!("q-options-{}", params.tab)).into_owned())
         .w_full()
         .gap(1.0)
         .role("listbox")
@@ -73,7 +73,7 @@ pub(super) fn build_options_list(
         .landmark_entry()
         .no_focus_ring();
     if let Some(idx) = params.active {
-        list_el = list_el.active_descendant(format!("q-opt-{idx}"));
+        list_el = list_el.active_descendant(crate::dock::scoped_key(&format!("q-opt-{idx}")).into_owned());
     }
     let mut answers = wire_list(list_el);
     for (i, (value, label, desc)) in params.list.iter().enumerate() {
@@ -124,7 +124,7 @@ pub(super) fn body_card_layout(
     max: Option<f32>,
 ) -> ([f32; 4], f32, Option<f32>) {
     let footer_h = if !minimized && allow_custom {
-        rune::memo::layout_with("question-footer", |r| (r[3].round() + 8.0).max(FOOTER_H))
+        rune::memo::layout_with(&crate::dock::scoped_key("question-footer"), |r| (r[3].round() + 8.0).max(FOOTER_H))
             .unwrap_or(FOOTER_H)
     } else {
         FOOTER_H
@@ -238,7 +238,7 @@ pub(super) fn advance_button_face(p: &Pal, last: bool, live: bool) -> El {
     };
     let b = button(
         p,
-        "q-next",
+        &crate::dock::scoped_key("q-next"),
         advance_label,
         if last {
             Variant::Submit
@@ -268,7 +268,7 @@ pub(super) fn composer_footer_frame(
 ) -> El {
     let actions_el = row().key("q-actions").child(advance_btn);
     let base_footer = row()
-        .key("question-footer")
+        .key(crate::dock::scoped_key("question-footer").into_owned())
         .w_full()
         .mt(8.0)
         .transition(fade);
