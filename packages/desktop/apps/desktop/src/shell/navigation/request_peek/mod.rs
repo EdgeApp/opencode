@@ -99,6 +99,16 @@ impl PeekRow {
 pub(crate) struct Shown {
     pub row: PeekRow,
     pub via: Via,
+    /// The row it moved from while open, so the surface slides from there (`view.rs`).
+    pub slide: Option<Slide>,
+}
+
+/// A move between rows while the popover is up: the first frame draws the surface where it was,
+/// at the old row (`from`); the next eases it to the new row (`gliding`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Slide {
+    pub from: Rc<str>,
+    pub gliding: bool,
 }
 
 /// The machine, written from hover handlers without dirtying anything a view reads.
@@ -107,6 +117,8 @@ pub(crate) struct Peek {
     machine: Machine<PeekRow>,
     /// The window's height as the popover last laid out, for the face's tallest.
     window_h: Cell<f32>,
+    /// A move between rows has drawn its first frame at the old row, so the glide can start.
+    slide_drawn: Cell<bool>,
 }
 
 static PEEK: Slot<Peek> = Slot::new_untracked_mut();
@@ -174,7 +186,7 @@ fn send(s: &mut App, event: Event<'_, PeekRow>, tx: &mut Tx) -> bool {
     let Some(peek) = s.kernel.slots.try_get_mut_untracked(&PEEK) else { return false };
     let before = peek.machine.state.shown().cloned();
     let fx = machine::step(&mut peek.machine, event, now);
-    let next = peek.machine.state.shown().cloned().zip(peek.machine.state.via()).map(|(row, via)| Shown { row, via });
+    let next = peek.machine.state.shown().cloned().zip(peek.machine.state.via()).map(|(row, via)| Shown { row, via, slide: None });
     apply(s, fx, before, next, tx)
 }
 
@@ -182,10 +194,28 @@ fn apply(s: &mut App, fx: Effects, before: Option<PeekRow>, next: Option<Shown>,
     if let Some(at) = fx.wake {
         tx.wake_at_key(WAKE, at);
     }
+    let next = next.map(|mut n| {
+        n.slide = match s.kernel.slots.untracked(&PEEK_OPEN) {
+            Some(prev) if prev.row == n.row => prev.slide.clone(),
+            // A move to another row while up slides the surface across, except where the surface
+            // is keyed by row (Reduce Motion) or nothing moves (software rendering).
+            Some(prev) if !*rune::Tracked::untracked(&s.appearance_state.reduced_motion) && !opencode_ui::style::settled_software() => {
+                tx.wake_at_key(WAKE, tx.clock());
+                if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
+                    p.slide_drawn.set(false);
+                }
+                Some(Slide { from: prev.row.anchor.clone(), gliding: false })
+            }
+            _ => None,
+        };
+        n
+    });
     let changed = s.kernel.slots.untracked(&PEEK_OPEN) != &next;
     if changed {
         // Every open and close plays the popover's own entrance and exit (`transition_shrinking`)
-        // with its colours landing at once, never through the Popover knobs' instant commit.
+        // with its colours landing at once, never through the Popover knobs' instant commit. A
+        // hover's timer opens and closes it with no input in the window, which would land at once.
+        tx.animated();
         tx.color_motion(Spring::NONE);
         if next.is_none() {
             s.kernel.slots.get_mut(&PEEK_DOCK).clear_rendered();
@@ -218,6 +248,18 @@ pub(super) fn poll(s: &mut App, tx: &mut Tx) -> bool {
         .is_some_and(|p| matches!(p.machine.state, State::Waiting { .. } | State::Leaving { .. }));
     let mut changed = timing && send(s, Event::Tick, tx);
     let Some(row) = shown(s).map(|o| o.row.clone()) else { return changed };
+    // Once a move between rows has drawn the surface at the old row, it eases across.
+    if shown(s).and_then(|o| o.slide.as_ref()).is_some_and(|sl| !sl.gliding) {
+        if s.kernel.slots.try_untracked(&PEEK).is_some_and(|p| p.slide_drawn.replace(false)) {
+            if let Some(sl) = s.kernel.slots.get_mut(&PEEK_OPEN).as_mut().and_then(|o| o.slide.as_mut()) {
+                sl.gliding = true;
+            }
+            tx.animated();
+            changed = true;
+        } else {
+            tx.wake_at_key(WAKE, tx.clock());
+        }
+    }
     let (bodies, missing) = host::waiting(s, &row);
     if !bodies && missing.is_empty() {
         return send(s, Event::Settled { uid: &row }, tx) || changed;
@@ -289,5 +331,5 @@ pub(crate) fn scene_open(s: &mut App, session: &str) {
     if let Some(peek) = s.kernel.slots.try_get_mut_untracked(&PEEK) {
         peek.machine.state = State::Open { uid: row.clone(), via: Via::Press };
     }
-    *s.kernel.slots.get_mut(&PEEK_OPEN) = Some(Shown { row, via: Via::Press });
+    *s.kernel.slots.get_mut(&PEEK_OPEN) = Some(Shown { row, via: Via::Press, slide: None });
 }

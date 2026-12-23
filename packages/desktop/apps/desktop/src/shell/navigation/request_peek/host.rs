@@ -212,6 +212,12 @@ pub(crate) fn max_h(s: &App) -> Option<f32> {
     (h > 0.0).then(|| (h * 0.7 - CHROME_H).max(120.0))
 }
 
+pub(crate) fn note_slide_drawn(s: &App) {
+    if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
+        p.slide_drawn.set(true);
+    }
+}
+
 pub(crate) fn note_window_h(s: &App, h: f32) {
     if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
         p.window_h.set(h);

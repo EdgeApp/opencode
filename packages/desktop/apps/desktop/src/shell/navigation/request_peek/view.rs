@@ -8,11 +8,11 @@ use opencode_ui::popover::{self, motion};
 use rune::{Align, Cx, El, KeyEvent, Side, Spring, SpringPair, Transition, Tx, col, row, text};
 use session_view::dock::{DockScope, Variant, with_scope};
 
-use super::{Event, PEEK_DOCK, PEEK_OPEN, PeekRow, Via, host, send};
+use super::{Event, PEEK_DOCK, PEEK_OPEN, PeekRow, Shown, Slide, Via, host, send};
 use crate::App;
 
 /// The popover's width (its face lays out `host::FACE_W` inside the padding).
-const W: f32 = 420.0;
+const W: f32 = 420.0; // dialog-size: ok (an anchored popover beside its row, not a dialog)
 const PAD: f32 = 12.0;
 
 /// The surface keeps one key across rows, so a switch slides it; under Reduce Motion each row
@@ -68,9 +68,8 @@ pub(super) fn render(s: &App, cx: &mut Cx<App>) -> Vec<El> {
                 send(s, Event::Engage, tx);
             }
         })
-        .transition(transition)
-        .anchored_fit(&*row.anchor, Side::Right, Align::Start, 6.0)
-        .anchored_round()
+        .transition(transition);
+    let surface = place(s, surface, cx, &shown, spring)
         .child(header(&p, row))
         .child(popover::divider(&p, "pk-head-rule"))
         .child(body)
@@ -84,6 +83,31 @@ pub(super) fn render(s: &App, cx: &mut Cx<App>) -> Vec<El> {
         })
     });
     scrim.into_iter().chain(std::iter::once(surface)).collect()
+}
+
+/// Beside the row, where the window shows it now. The surface anchors to that rect rather than
+/// the row's key, so one that closes as its row moves to another section (its request settled)
+/// shrinks where it stood instead of jumping after the row. After a move between rows it is
+/// first drawn at the old row, then eases to the new one on its own spring.
+fn place(s: &App, surface: El, cx: &Cx<App>, shown: &Shown, spring: Spring) -> El {
+    let anchor = &*shown.row.anchor;
+    let Some(rect) = cx.window_layout(anchor) else {
+        return surface.anchored_fit(anchor, Side::Right, Align::Start, 6.0).anchored_round();
+    };
+    let dy = match &shown.slide {
+        Some(Slide { from, gliding: false }) => cx.window_layout(from).map_or(0.0, |was| was[1] - rect[1]),
+        _ => 0.0,
+    };
+    let glides = shown.slide.as_ref().is_some_and(|sl| sl.gliding);
+    if shown.slide.as_ref().is_some_and(|sl| !sl.gliding) {
+        host::note_slide_drawn(s);
+    }
+    surface
+        .offset(0.0, dy)
+        .offset_motion(if glides { spring } else { Spring::NONE })
+        .anchored_rect_fit(rect, Side::Right, Align::Start, 6.0)
+        .anchored_scope(anchor)
+        .anchored_round()
 }
 
 fn header(p: &Pal, row: &PeekRow) -> El {
