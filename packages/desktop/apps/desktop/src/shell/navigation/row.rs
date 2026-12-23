@@ -275,6 +275,9 @@ fn render_session_row(
         (0.0, false)
     };
     let heard = s.session_browser_heard(&info.server, &info.id);
+    // Read outside the memo so the sidebar region hears the popover open and close.
+    let waiting = super::request_peek::Waiting::of(sr.status);
+    let peek_open = waiting.is_some() && with_prefixed_key("nav-row-", sr.uid(), |k| super::request_peek::open_at(s, k));
     let row_ver = {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
@@ -290,7 +293,7 @@ fn render_session_row(
             (sr.status, sr.depth, sr.subagents, sr.pinned, selected, sr.archived, sr.hidden_until_reply, ArchiveAction::for_row(sr)),
             (drag_offset.to_bits(), drag_lifted),
             (pos, size, under_project, under_server, marked, muted, has_draft, multi_selected, heard),
-            (design, actions, server_label.as_deref(), age),
+            (design, actions, server_label.as_deref(), age, waiting, peek_open),
         )
             .hash(&mut h);
         h.finish()
@@ -314,12 +317,18 @@ fn render_session_row(
             );
             let uid_menu = sr.uid().to_owned();
             let act_menu = info.activity;
-            let act_count = visible_action_count(&super::row_actions::ActionRow::of(sr), actions);
+            let peek_row = super::request_peek::PeekRow::new(row_key, &info.server, &info.id, &info.title, &info.project_name);
+            let asked = waiting.map(|kind| super::request_peek::Asked { kind, row: peek_row.clone(), open: peek_open });
+            let act_row = super::row_actions::ActionRow::of(sr, asked.clone());
+            let act_count = visible_action_count(&act_row, actions);
             // The actions take the status column's place, ending on it, and cover the time column
             // beside it; the title only gives way to whatever reaches past those.
             let mark = match sr.status {
                 Status::Idle if muted => Some(crate::view::sidebar::pins::muted_mark(p)),
-                st => status_mark(p, st),
+                st => status_mark(p, st).map(|dot| match &asked {
+                    Some(a) => super::request_peek::status_target(p, a.row.clone(), a.kind, a.open, dot),
+                    None => dot,
+                }),
             };
             // A draft takes the status column when there's no mark, as side tabs' rows do.
             let draft_beside = has_draft && mark.is_some();
@@ -340,7 +349,7 @@ fn render_session_row(
             } else {
                 (actions_clear(act_count) - STATUS_OVERHANG - trail - 6.0).max(0.0)
             };
-            let inline = inline_actions(p, sr, actions, always_show_actions, 16.0);
+            let inline = inline_actions(p, &act_row, actions, always_show_actions, 16.0);
             let highlighted = selected || multi_selected;
             // Active rows use text ink; inactive rows stay calm muted ink.
             let title_color = if sr.archived { p.faint } else { section_head::row_ink(p, highlighted) };
@@ -453,7 +462,9 @@ fn render_session_row(
                     s.open_session(&srv_open, &id_open, tx);
                 })
                 .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
-                    tx.live_only();
+                    if !super::request_peek::hover(s, &peek_row, inside, waiting.is_some(), tx) {
+                        tx.live_only();
+                    }
                     if srv_hover == *crate::servers::runtime::active(s) {
                         s.hover_prefetch(&id_hover, inside, tx);
                     }
