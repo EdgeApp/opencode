@@ -6,7 +6,7 @@
 use std::ops::ControlFlow;
 
 use opencode_kit::model::Pending;
-use rune::{Color, El, KeyEvent, Shadow, SpringPair, TextStyle, Transition, Tx, row, text};
+use rune::{Color, El, KeyEvent, Shadow, SpringPair, TextStyle, Transition, Tx, el, row, text};
 
 use crate::composer::ComposerHost;
 use crate::focus::FocusExt;
@@ -78,6 +78,9 @@ pub trait DockHost: ComposerHost {
     /// Sends form `id`'s answer (`Dock::answer`).
     fn dock_submit_form(&mut self, id: &str);
     fn dock_dismiss_form(&mut self, id: &str);
+    /// Scrolls the chat to the message holding request `form_or_request_id` (its `metadata.tool` or
+    /// permission `source`); the dock offers Jump only for a request that carries that link.
+    fn dock_jump(&mut self, _tx: &mut Tx, _form_or_request_id: &str) {}
     /// Saves a write-only environment secret and replies to its waiting `env-secret` form.
     fn dock_save_secret(&mut self, _req: secret::SaveRequest, _tx: &mut Tx) {}
     /// Whether request `id` still waits.
@@ -183,6 +186,13 @@ pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
 pub fn face_transition(k: &rune_knobs::Knobs) -> Transition {
     Transition::asymmetric(Transition::offset(0.0, knobs::value(k, &knobs::FACE_RISE)).combined(Transition::opacity()), Transition::opacity())
         .springs(SpringPair { enter: knobs::spring(k, &knobs::FACE_IN), exit: knobs::spring(k, &knobs::FADE_OUT) })
+}
+
+/// The dock's visible icon button (`q-dismiss`, `q-minimize` folded, `q-jump`, `perm-jump`):
+/// 28 pt, radius 6, its label as a tooltip above it.
+pub(super) fn header_icon_btn(p: &Pal, key: &'static str, label: &'static str, glyph: El, live: bool) -> El {
+    let b = el().key(key).role("button").label(label).size(28.0, 28.0).radius(6.0).center().child(glyph);
+    if live { b.focus_default(p).help(label).help_above().hover(p.hover).press(p.pressed) } else { b.opacity(0.5).disabled(true).focusable(false) }
 }
 
 #[derive(Clone, Copy, PartialEq)]

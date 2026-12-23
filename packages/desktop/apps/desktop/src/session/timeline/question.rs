@@ -163,10 +163,58 @@ mod story {
         ("question-long", |s| {
             crate::open_scene(s);
             s.finish_stream();
+            reopen_question_call(s);
             let q = long::form(s);
             s.apply_event("form.created", &q);
         }),
+        // Claude's reply leads in to a question still waiting (its call running, so it has no
+        // row yet); the form carries its link, so the dock offers Jump. `--script` presses `q-jump`.
+        ("question-jump", |s| {
+            crate::open_scene(s);
+            s.finish_stream();
+            reopen_question_call(s);
+            let q = s.fixture_run.fixture["question"].clone();
+            s.apply_event("form.created", &q);
+        }),
+        // The test run's approval, linked to its shell call two turns up; `--script` presses `perm-jump`.
+        ("permission-jump", |s| {
+            crate::open_scene(s);
+            s.finish_stream();
+            let crate::Route::Session { id, .. } = (*s.route).clone() else { return };
+            s.apply_event("permission.asked", &serde_json::json!({
+                "id": "per_scene_jump",
+                "sessionID": id,
+                "action": "bash",
+                "resources": ["bun test src/net"],
+                "save": ["bun test src/net"],
+                "metadata": { "input": { "command": "bun test src/net", "description": "Run the network tests" } },
+                "source": { "type": "tool", "messageID": "msg_001a162c36130003fixture00", "id": "call_shell_53000" },
+            }));
+        }),
+        // `question` with no `metadata.tool`: the dock offers no Jump.
+        ("question-unlinked", |s| {
+            crate::open_scene(s);
+            s.finish_stream();
+            let mut q = s.fixture_run.fixture["question"].clone();
+            if let Some(meta) = q["metadata"].as_object_mut() {
+                meta.remove("tool");
+            }
+            s.apply_event("form.created", &q);
+        }),
     ]);
+
+    /// Puts the fixture reply's question call back to running, as a question waiting on its
+    /// answer is, so the transcript has no row for it.
+    fn reopen_question_call(s: &mut App) {
+        let call = s.fixture_run.fixture["question"]["metadata"]["tool"]["id"].clone();
+        let called = s.fixture_run.fixture["stream"]["events"]
+            .as_array()
+            .and_then(|events| events.iter().find(|e| e["type"] == "session.tool.called" && e["data"]["id"] == call))
+            .map(|e| e["data"].clone());
+        if let Some(data) = called {
+            s.apply_event("session.tool.called", &data);
+        }
+    }
 
     rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
         crate::stories::Story::session("Question dock/Long question", LONG_KEYS),

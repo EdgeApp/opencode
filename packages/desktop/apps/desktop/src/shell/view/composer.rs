@@ -263,6 +263,12 @@ impl session_view::dock::DockHost for App {
     fn dock_save_secret(&mut self, req: session_view::dock::secret::SaveRequest, _tx: &mut Tx) {
         self.save_secret_form(req);
     }
+    fn dock_jump(&mut self, tx: &mut Tx, id: &str) {
+        // The request's own session: a subagent's question jumps into that child session.
+        let Some((session, link)) = self.pending.iter().find(|p| p.id() == id).and_then(|p| Some((p.session().to_owned(), p.tool()?.clone()))) else { return };
+        let server = self.checkout.active_untracked().clone();
+        crate::plugin_host::services::timeline_jump::jump_to_request(self, server, session, link, tx);
+    }
     fn dock_waiting(&self, id: &str) -> bool {
         self.pending.iter().any(|p| p.id() == id)
     }

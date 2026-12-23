@@ -4227,6 +4227,13 @@
  "question": {
   "id": "frm_fx0001",
   "sessionID": "ses_fx0001aaaaaaaaaaaaaaaaaa",
+  "metadata": {
+   "kind": "question",
+   "tool": {
+    "messageID": "msg_001a162cb6dbc013fixture00",
+    "id": "call_question_reply"
+   }
+  },
   "title": "",
   "fields": [
    {
