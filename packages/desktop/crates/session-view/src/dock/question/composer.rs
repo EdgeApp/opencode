@@ -249,7 +249,7 @@ fn face_inner(s: &dyn face_ops::FaceOps, p: &Pal, f: &Form, bound: std::rc::Rc<B
     let text_of = field_prompt(field);
     let markdown_el = prompt_has_markdown(minimized, text_of).then(|| {
         let scope = format!("q-{}-md-{tab}", f.id);
-        let width = composer_fold::prompt_width(f.fields.len(), minimized);
+        let width = composer_fold::prompt_width(f.fields.len(), minimized, f.linked);
         // `finish_markdown_el` clears `selection_group` for timeline callers; `q-text` sits in the dock outside `timeline/chrome.rs`'s group.
         readable(p, col().key("q-text").w_full().selection_group(true).child(s.markdown_view(p, &scope, width, text_of)))
     });

@@ -31,6 +31,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
         can_save: true,
         automation: None,
         required: false,
+        tool: None,
     });
     s.settings.auto_accept = s.fixture_run.variant == 1;
     if s.settings.auto_accept {

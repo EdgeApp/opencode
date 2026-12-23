@@ -17,6 +17,8 @@ use super::{DockHost, Variant, button, face_transition, ops};
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
 
+mod jump;
+
 const HINT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 /// Queue position (`1 of 3`): muted tabular digits so width stays steady as the queue drains.
 const COUNTER: TextStyle = TextStyle::new(12.0, 440.0).lh(20.0).features("\"tnum\"");
@@ -289,7 +291,7 @@ fn permission_card_frame(
     said: String,
     mut details: Option<El>,
     script: Option<El>,
-    source: Option<El>,
+    (source, jump): (Option<El>, Option<El>),
     (deny, approve): (El, El),
     fade: rune::Transition,
 ) -> El {
@@ -324,7 +326,7 @@ fn permission_card_frame(
     let footer = row().key("permission-footer").w_full().flex_wrap().justify_end().gap(8.0).center_y();
     let mut header = None;
     let mut footer = if let Some(source) = source {
-        let heading = row().center_y().gap(8.0).child(prompt).child(source);
+        let heading = row().center_y().gap(8.0).child(prompt).child(source).children(jump);
         if let Some(script) = script {
             header = Some(heading.w_full());
             let body = col().grow(1.0).min_w(0.0).gap(10.0).children(details).child(script);
@@ -337,7 +339,7 @@ fn permission_card_frame(
             footer.child(heading.grow(1.0).min_w(250.0))
         }
     } else {
-        footer.child(prompt)
+        footer.child(prompt.children(jump))
     };
     footer = footer.child(
         row()
@@ -593,6 +595,7 @@ mod face_ops {
         fn wire_answer(&self, b: El, bound: Rc<BoundRequest>, decision: &'static str) -> El;
         fn wire_details(&self, b: El, bound: Rc<BoundRequest>) -> El;
         fn permission_menu(&self, id: &str, arrow: El) -> El;
+        fn jump_button(&self, p: &Pal, bound: Rc<BoundRequest>, live: bool) -> El;
     }
 
     const _: Option<&dyn PermFaceOps> = None;
@@ -631,6 +634,7 @@ mod face_ops {
         fn permission_menu(&self, id: &str, arrow: El) -> El {
             <S as DockHost>::dock_permission_menu(self, id, arrow)
         }
+        fn jump_button(&self, p: &Pal, bound: Rc<BoundRequest>, live: bool) -> El { super::jump::button::<S>(p, bound, live) }
     }
 }
 
@@ -646,6 +650,7 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
             input,
             can_save,
             automation,
+            tool,
             ..
         },
         total,
@@ -716,8 +721,9 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
         if !live {
             return button.disabled(true).focusable(false);
         }
-        s.wire_details(button.focus_default(p).hover(p.hover).press(p.pressed), bound)
+        s.wire_details(button.focus_default(p).hover(p.hover).press(p.pressed), std::rc::Rc::clone(&bound))
     });
+    let jump = tool.is_some().then(|| s.jump_button(p, bound, live));
     // Keep the entire permission identifier visible, even in a narrow pane.
     let heading = match input.as_deref() {
         Some(PermissionInput::Publish { .. }) => text(title).max_lines(3),
@@ -730,7 +736,7 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
         said,
         details,
         script,
-        source,
+        (source, jump),
         (deny, approve),
         face_transition(s.knobs()),
     );
