@@ -394,6 +394,27 @@ pub(crate) fn held_fill(p: &Pal, open: bool) -> Option<El> {
     })
 }
 
+/// The held fill inside the row's action bar, which sits in an instant
+/// hover group: a node mounted there while the group rests hidden mounts
+/// unseen, with no transition, so it would pop in when hover intent opens
+/// the popover. It stays mounted and fades its opacity instead.
+pub(crate) fn held_fill_in_bar(p: &Pal, open: bool) -> El {
+    let spring = if opencode_ui::style::settled_software() {
+        Spring::NONE
+    } else if open {
+        Spring::new(0.08, 0.0)
+    } else {
+        Spring::new(0.06, 0.0)
+    };
+    el().key("held")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(4.0)
+        .fill(p.layer2)
+        .a11y_hidden()
+        .opacity(if open { 1.0 } else { 0.0 })
+        .opacity_motion(spring)
+}
+
 /// Request `rid` is gone: the popover's Dock keeps nothing for it.
 pub(crate) fn forget(app: &mut App, rid: &str) {
     if app.kernel.slots.try_untracked(&PEEK_DOCK).is_some_and(|d| d.has_request(rid)) {
