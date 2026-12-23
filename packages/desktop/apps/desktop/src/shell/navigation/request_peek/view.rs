@@ -70,7 +70,7 @@ pub(super) fn render(s: &App, cx: &mut Cx<App>) -> Vec<El> {
         })
         .transition(transition);
     let surface = place(s, surface, cx, &shown, spring)
-        .child(header(&p, row))
+        .child(fade(header(&p, row), ["pk-head-", &row.anchor].concat()))
         .child(popover::divider(&p, "pk-head-rule"))
         .child(body)
         .child(popover::divider(&p, "pk-foot-rule"))
@@ -113,7 +113,6 @@ fn place(s: &App, surface: El, cx: &Cx<App>, shown: &Shown, spring: Spring) -> E
 fn header(p: &Pal, row: &PeekRow) -> El {
     use opencode_feature_tab_preview::{PROJECT, TITLE};
     col()
-        .key("pk-head")
         .w_full()
         .gap(4.0)
         .children((!row.project.is_empty()).then(|| text(row.project.to_string()).key("pk-project").font(PROJECT).color(p.muted).wrap_anywhere()))
@@ -143,28 +142,33 @@ fn row_line(p: &Pal, loading: &'static str) -> El {
 /// The body cross-fades by key: the old one out in 60 ms as the new one comes in over 80 ms,
 /// while the surface eases its height between them.
 fn fade_wrap(body: El, key: String) -> El {
+    fade(body, key).w_full()
+}
+
+/// `el` keyed `key`, cross-fading with what had another key there: out in 60 ms, in over 80 ms.
+/// The header (a row switch) and the Jump button (its label) change this way, as the face does.
+fn fade(el: El, key: String) -> El {
     let springs = if opencode_ui::style::settled_software() {
         SpringPair::NONE
     } else {
         SpringPair { enter: Spring::new(0.08, 0.0), exit: Spring::new(0.06, 0.0) }
     };
-    body.key(key).w_full().transition(Transition::opacity().springs(springs))
+    el.key(key).transition(Transition::opacity().springs(springs))
 }
 
 fn footer(p: &Pal, peek: &PeekRow, linked: bool, question: bool) -> El {
     let jump = linked.then(|| {
         let label = if question { t!("rune.question.jump") } else { t!("rune.permission.jump") };
-        session_view::dock::button(p, "pk-jump", label, Variant::Neutral, None, true).on_press(|s: &mut App, tx: &mut Tx| {
+        let button = session_view::dock::button(p, "pk-jump", label, Variant::Neutral, None, true).on_press(|s: &mut App, tx: &mut Tx| {
             let Some((id, _)) = with_scope(DockScope::Peek, || current(s)) else { return };
             host::jump(s, tx, &id);
-        })
+        });
+        fade(row().child(button), if question { "pk-jump-question" } else { "pk-jump-approval" }.to_owned())
     });
     let (server, session) = (peek.server.clone(), peek.session.clone());
     let open = session_view::dock::button(p, "pk-open", t!("rune.navigation.request.openChat"), Variant::Neutral, None, true).on_press(
         move |s: &mut App, tx: &mut Tx| {
-            super::close(s, tx);
-            use crate::session_menu::SessionMenuHost as _;
-            s.open_session(&server, &session, tx);
+            super::close_then(s, super::Then::Open { server: server.clone(), session: session.clone() }, tx);
         },
     );
     row().key("pk-foot").w_full().gap(8.0).justify_end().center_y().children(jump).child(open)

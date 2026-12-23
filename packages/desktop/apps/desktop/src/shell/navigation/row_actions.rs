@@ -272,9 +272,9 @@ fn request_button(p: &Pal, asked: &super::request_peek::Asked) -> El {
         .radius(4.0)
         .center()
         .focus_inset(p)
-        .fill(if asked.open { p.layer2 } else { rune::Color::TRANSPARENT })
         .hover(p.layer2)
         .on_press(move |s: &mut App, tx: &mut Tx| super::request_peek::press(s, &row, tx))
+        .children(super::request_peek::held_fill(p, asked.open))
         .child(status_dot(p, Dot::Attention, DOT))
 }
 

@@ -265,6 +265,5 @@ pub(crate) fn jump(s: &mut App, tx: &mut Tx, id: &str) {
         ControlFlow::Continue(())
     });
     let Some((session, link)) = found else { return };
-    super::close(s, tx);
-    crate::plugin_host::services::timeline_jump::jump_to_request(s, r.server, session, link, tx);
+    super::close_then(s, super::Then::Jump { server: r.server, session, link }, tx);
 }

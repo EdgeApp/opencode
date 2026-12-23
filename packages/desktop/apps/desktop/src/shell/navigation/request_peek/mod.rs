@@ -19,7 +19,7 @@ use opencode_kit::model::Pending;
 use opencode_kit::servers::ServerKey;
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
-use rune::{El, Spring, Tx, WakeKey, el};
+use rune::{El, Spring, SpringPair, Transition, Tx, WakeKey, el};
 use session_view::dock::{Dock, DockScope, with_scope};
 
 pub(crate) use machine::Via;
@@ -30,6 +30,8 @@ use crate::App;
 
 pub(crate) const OVERLAY_ID: &str = "overlay.request_peek";
 const WAKE: WakeKey = WakeKey::new(0x7265_7170_6565_6b00);
+/// When a footer press's page change is due ([`Then`]).
+const THEN_WAKE: WakeKey = WakeKey::new(0x7265_7170_6565_6b01);
 /// The status target's size, as `subagent_toggle`'s.
 const TARGET: f32 = 20.0;
 
@@ -119,6 +121,17 @@ pub(crate) struct Peek {
     window_h: Cell<f32>,
     /// A move between rows has drawn its first frame at the old row, so the glide can start.
     slide_drawn: Cell<bool>,
+    /// A footer press's page change, and when it's due (`close_then`).
+    then: std::cell::RefCell<Option<(f64, Then)>>,
+}
+
+/// What Jump and Open chat do once the popover has left: opening a session settles the window
+/// and a jump's reveal can commit at once, either of which would land the popover's exit in the
+/// frame it starts.
+#[derive(Debug)]
+pub(crate) enum Then {
+    Jump { server: ServerKey, session: String, link: opencode_kit::model::ToolLink },
+    Open { server: ServerKey, session: Rc<str> },
 }
 
 static PEEK: Slot<Peek> = Slot::new_untracked_mut();
@@ -176,9 +189,57 @@ pub(crate) fn key_right(s: &mut App, view: &super::view_model::ListView, tx: &mu
     true
 }
 
-/// Closes the popover where it stands (Jump, Open chat).
+/// Closes the popover where it stands.
 pub(super) fn close(s: &mut App, tx: &mut Tx) {
     send(s, Event::OutsidePress, tx);
+}
+
+/// Closes the popover, then does `then` once its exit has played (Jump, Open chat): 80% of the
+/// popover's duration as it shrinks, longer under Reduce Motion, whose fade has a longer tail.
+pub(crate) fn close_then(s: &mut App, then: Then, tx: &mut Tx) {
+    close(s, tx);
+    let secs = if opencode_ui::style::settled_software() {
+        0.0
+    } else {
+        let exit = s.diag.knobs.get(&opencode_ui::popover::motion::DURATION) * 0.8;
+        if *rune::Tracked::untracked(&s.appearance_state.reduced_motion) { exit * 2.0 } else { exit }
+    };
+    if secs <= 0.0 {
+        return run_then(s, then, tx);
+    }
+    let due = tx.clock() + f64::from(secs);
+    if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
+        *p.then.borrow_mut() = Some((due, then));
+    }
+    tx.wake_at_key(THEN_WAKE, due);
+}
+
+fn run_then(s: &mut App, then: Then, tx: &mut Tx) {
+    match then {
+        Then::Jump { server, session, link } => crate::plugin_host::services::timeline_jump::jump_to_request(s, server, session, link, tx),
+        Then::Open { server, session } => {
+            use crate::session_menu::SessionMenuHost as _;
+            s.open_session(&server, &session, tx);
+        }
+    }
+}
+
+/// A footer press's page change, once due.
+fn poll_then(s: &mut App, tx: &mut Tx) -> bool {
+    let Some(p) = s.kernel.slots.try_untracked(&PEEK) else { return false };
+    let due = p.then.borrow().as_ref().map(|(at, _)| *at);
+    match due {
+        Some(at) if tx.clock() >= at => {
+            let Some((_, then)) = p.then.borrow_mut().take() else { return false };
+            run_then(s, then, tx);
+            true
+        }
+        Some(at) => {
+            tx.wake_at_key(THEN_WAKE, at);
+            false
+        }
+        None => false,
+    }
 }
 
 fn send(s: &mut App, event: Event<'_, PeekRow>, tx: &mut Tx) -> bool {
@@ -241,6 +302,9 @@ fn apply(s: &mut App, fx: Effects, before: Option<PeekRow>, next: Option<Shown>,
 /// The frame's poll: the hover's timers, a row that stopped waiting, and the permission queue
 /// the popover's face reads.
 pub(super) fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    if poll_then(s, tx) {
+        return true;
+    }
     let timing = s
         .kernel
         .slots
@@ -305,10 +369,29 @@ pub(crate) fn status_target(p: &Pal, row: PeekRow, waiting: Waiting, open: bool,
         .size(TARGET, TARGET)
         .radius(4.0)
         .center()
-        .fill(if open { p.layer2 } else { rune::Color::TRANSPARENT })
         .hover(p.layer2)
         .on_press(move |s: &mut App, tx: &mut Tx| press(s, &row, tx))
+        .children(held_fill(p, open))
         .child(dot)
+}
+
+/// What a target holds while its popover is up: its hover fill, as a layer under the dot that
+/// fades in over 80 ms and out over 60 ms. The popover's open and close land colours at once
+/// (`apply`), so a fill colour would snap when a resting hover or its leaving opens or closes it.
+pub(crate) fn held_fill(p: &Pal, open: bool) -> Option<El> {
+    let springs = if opencode_ui::style::settled_software() {
+        SpringPair::NONE
+    } else {
+        SpringPair { enter: Spring::new(0.08, 0.0), exit: Spring::new(0.06, 0.0) }
+    };
+    open.then(|| {
+        el().key("held")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(4.0)
+            .fill(p.layer2)
+            .a11y_hidden()
+            .transition(Transition::opacity().springs(springs))
+    })
 }
 
 /// Request `rid` is gone: the popover's Dock keeps nothing for it.
