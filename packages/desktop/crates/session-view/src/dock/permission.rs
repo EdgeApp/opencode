@@ -608,7 +608,15 @@ mod face_ops {
         fn schedule(&self, trigger: &AutomationTrigger) -> String {
             <S as DockHost>::dock_automation_schedule(self, trigger)
         }
-        fn pane_h(&self) -> Option<f32> { <S as DockHost>::dock_pane_h(self) }
+        // In the popover the face's own tallest bounds it, not the chat pane behind it: three
+        // quarters of it, so a script and its patterns (0.7 of that) leave the title and the
+        // buttons in view.
+        fn pane_h(&self) -> Option<f32> {
+            match crate::dock::scope() {
+                crate::dock::DockScope::Peek => <S as DockHost>::dock_max_h(self).map(|h| h * 0.75),
+                crate::dock::DockScope::Chat => <S as DockHost>::dock_pane_h(self),
+            }
+        }
         fn build_scroller(&self, p: &Pal, key: &str, vp: El, list: El) -> El {
             crate::scroller::scroller(key).always_visible().build::<S>(p, vp, list)
         }
