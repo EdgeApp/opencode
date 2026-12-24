@@ -1024,6 +1024,31 @@ describe("Permission", () => {
     }),
   )
 
+  it.effect("an always reply saved while assert looks up its source settles that request", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const looking = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const locate = Effect.gen(function* () {
+        yield* Deferred.succeed(looking, undefined)
+        yield* Deferred.await(release)
+        return { type: "tool" as const, messageID: "msg_late", id: "toolu_late" }
+      })
+      const late = yield* service
+        .assert(assertion({ id: undefined, resources: [".env"] }), { locate })
+        .pipe(Effect.exit, Effect.forkScoped)
+      yield* Deferred.await(looking)
+      const first = yield* service.ask(
+        assertion({ id: Permission.ID.create("per_first"), resources: [".env"], save: ["*"] }),
+      )
+      yield* service.reply({ requestID: first.id, reply: "always" })
+      yield* Deferred.succeed(release, undefined)
+      expect((yield* Fiber.join(late))._tag).toBe("Success")
+      expect(yield* service.list()).toEqual([])
+    }),
+  )
+
   it.effect("rejecting one native approval rejects its message's others and leaves a later message's pending", () =>
     Effect.gen(function* () {
       yield* setup()

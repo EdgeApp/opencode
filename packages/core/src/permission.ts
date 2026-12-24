@@ -212,6 +212,8 @@ const layer = Layer.effect(
     const pending = new Map<ID, Pending>()
     const parents = new Map<string, Tool.CallID>()
     let closed = false
+    // Counts saved "always" rules, so an assert whose source lookup outlasted a save knows to evaluate again.
+    let savedRules = 0
 
     const close = Effect.gen(function* () {
       closed = true
@@ -365,10 +367,14 @@ const layer = Layer.effect(
     const assert = Effect.fn("Permission.assert")((input: AssertInput, options?: AssertOptions) =>
       Effect.gen(function* () {
         // A running step still borrows this Location after reload. Only creating a prompt needs an open Location.
-        const result = yield* evaluateInput(input)
+        const saves = savedRules
+        const first = yield* evaluateInput(input)
         // Only a request the user will see looks up its source, outside the uninterruptible region below.
         const located =
-          result.effect === "ask" && input.source === undefined && options?.locate ? yield* options.locate : undefined
+          first.effect === "ask" && input.source === undefined && options?.locate ? yield* options.locate : undefined
+        // The lookup can take a while. An "always" reply saved meanwhile only settles requests already pending,
+        // so evaluate again when one landed; otherwise the first result stands and the hooks run once.
+        const result = savedRules === saves ? first : yield* evaluateInput(input)
         return yield* Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             if (result.effect === "deny") return yield* blocked(input, result)
@@ -446,6 +452,7 @@ const layer = Layer.effect(
               action: existing.request.action,
               resources: existing.request.save,
             })
+            savedRules++
           }
           yield* Deferred.succeed(existing.deferred, undefined)
           pending.delete(input.requestID)
