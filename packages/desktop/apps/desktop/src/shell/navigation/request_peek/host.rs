@@ -7,6 +7,7 @@ use std::ops::ControlFlow;
 use opencode_kit::model::{Pending, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use rune::{El, Transition, Tx};
+use rustc_hash::FxHashMap;
 use session_view::dock::{Dock, DockChrome, DockScope, scope, with_scope};
 
 use super::{PEEK, PEEK_DOCK, PeekRow, shown};
@@ -22,8 +23,9 @@ pub(crate) fn peeking() -> bool {
     scope() == DockScope::Peek
 }
 
+/// Whether `server` is the window's own, aliases included.
 pub(crate) fn is_active(s: &App, server: &ServerKey) -> bool {
-    server == crate::servers::runtime::active(s)
+    crate::servers::runtime::same_peer_key(server, crate::servers::runtime::active(s))
 }
 
 pub(crate) fn dock(s: &App) -> &Dock {
@@ -50,23 +52,38 @@ pub(crate) fn server(s: &App) -> Option<&str> {
     peek_row(s).map(|r| r.server.as_str())
 }
 
-/// The root of `id` among a parked server's sessions.
-fn root_in<'a>(sessions: &'a [SessionInfo], id: &'a str) -> &'a str {
-    let mut cur = id;
-    for _ in 0..64 {
-        match sessions.iter().find(|i| &*i.id == cur).and_then(|i| i.parent.as_deref()) {
-            Some(parent) => cur = parent,
-            None => break,
-        }
+/// A parked server's sessions by their parents, built once per read of its nav data so each hop
+/// of a family walk is a lookup rather than a scan of every session.
+struct Parents<'a>(FxHashMap<&'a str, &'a str>);
+
+impl<'a> Parents<'a> {
+    fn new(sessions: &'a [SessionInfo]) -> Self {
+        Parents(sessions.iter().filter_map(|i| i.parent.as_deref().map(|p| (&*i.id, p))).collect())
     }
-    cur
+
+    /// The root of `id`.
+    fn root<'b>(&self, id: &'b str) -> &'b str
+    where
+        'a: 'b,
+    {
+        let mut cur = id;
+        for _ in 0..64 {
+            match self.0.get(cur) {
+                Some(&parent) if parent != cur => cur = parent,
+                _ => break,
+            }
+        }
+        cur
+    }
 }
 
-/// Visits the open requests in `session`'s family on `server`, as `App::pending_for` lists them
-/// on the window's own server.
+/// Visits the open requests in `session`'s family on `server`: the family's own, never the
+/// directory's global forms `App::pending_for` adds for the chat's dock, so the window's own
+/// server and a parked one list the same.
 pub(crate) fn visit_pending(s: &App, server: &ServerKey, session: &str, f: &mut dyn FnMut(&Pending) -> ControlFlow<()>) {
     if is_active(s, server) {
-        for p in s.pending_for(session) {
+        let root = s.root_of(session);
+        for p in s.pending.iter().filter(|p| s.root_of(p.session()) == root) {
             if f(p).is_break() {
                 return;
             }
@@ -75,8 +92,12 @@ pub(crate) fn visit_pending(s: &App, server: &ServerKey, session: &str, f: &mut 
     }
     let _ = s.checkout.with_parked_nav(server, |link, _, _, _, _| {
         link.with_nav_data(|_, sessions, _, _, _, pending, _, _| {
-            let root = root_in(sessions, session);
-            for p in pending.iter().filter(|p| root_in(sessions, p.session()) == root) {
+            if pending.is_empty() {
+                return;
+            }
+            let parents = Parents::new(sessions);
+            let root = parents.root(session);
+            for p in pending.iter().filter(|p| parents.root(p.session()) == root) {
                 if f(p).is_break() {
                     return;
                 }
@@ -126,7 +147,13 @@ pub(crate) fn waiting(s: &App, row: &PeekRow) -> (bool, Vec<String>) {
         note(rune::Tracked::untracked(&s.requests), &|id| s.root_of(id).to_owned());
     } else {
         let _ = s.checkout.with_parked_nav(&row.server, |link, _, _, _, _| {
-            link.with_nav_data(|_, sessions, _, _, requests, _, _, _| note(requests, &|id| root_in(sessions, id).to_owned()))
+            link.with_nav_data(|_, sessions, _, _, requests, _, _, _| {
+                if requests.is_empty() {
+                    return;
+                }
+                let parents = Parents::new(sessions);
+                note(requests, &|id| parents.root(id).to_owned())
+            })
         });
     }
     (!bodies.is_empty(), missing)
