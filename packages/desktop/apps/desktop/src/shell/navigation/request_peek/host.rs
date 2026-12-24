@@ -355,11 +355,12 @@ pub(crate) fn shows(s: &App, id: &str) -> bool {
 
 /// The approval's split menu, for the popover: its pick answers on the row's server, and only
 /// while the face still shows that request.
-pub(crate) fn permission_menu(id: &str, trigger: El) -> El {
+pub(crate) fn permission_menu(s: &App, id: &str, trigger: El) -> El {
     use crate::popup::{Align, Item, Menu, MenuButton};
     const KEY: &str = "pk-perm-options";
     let id = id.to_owned();
-    trigger.key(KEY).menu_button(KEY, move |s: &mut App, tx: &mut Tx| {
+    // VoiceOver reads the trigger as expanded while its menu is open, as the chat's does.
+    trigger.key(KEY).expanded(s.popup.open_at(KEY)).menu_button(KEY, move |s: &mut App, tx: &mut Tx| {
         if !shows(s, &id) {
             return;
         }

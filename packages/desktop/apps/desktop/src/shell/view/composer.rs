@@ -247,7 +247,7 @@ impl session_view::dock::DockHost for App {
         self.auto_accepts(session)
     }
     fn dock_permission_menu(&self, id: &str, trigger: El) -> El {
-        if peek::peeking() { return peek::permission_menu(id, trigger) }
+        if peek::peeking() { return peek::permission_menu(self, id, trigger) }
         crate::permission::menu_button(self, id, trigger)
     }
     fn dock_automation_schedule(&self, trigger: &opencode_kit::model::AutomationTrigger) -> String {
