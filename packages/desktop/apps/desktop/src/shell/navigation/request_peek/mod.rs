@@ -128,6 +128,11 @@ pub(crate) struct Peek {
     /// The sessions on a parked server whose requests this popover has asked for, so each is
     /// read once per open rather than checked out on every frame.
     asked: std::cell::RefCell<Vec<String>>,
+    /// The row's parked server's sessions by id, for the face's family walks (`host.rs`).
+    parked: std::cell::RefCell<host::ParkedSessions>,
+    /// Right Arrow opened the popover before its request's body was read: the keyboard went to
+    /// its first control, and moves to a question's answers once the face draws them (`poll`).
+    owes_answers: Cell<bool>,
 }
 
 /// What Jump and Open chat do once the popover has left: opening a session settles the window
@@ -299,7 +304,11 @@ fn apply(s: &mut App, fx: Effects, before: Option<PeekRow>, next: Option<Shown>,
             }
             if next.as_ref().map(|n| &n.row) != s.kernel.slots.untracked(&PEEK_OPEN).as_ref().map(|o| &o.row) {
                 p.asked.borrow_mut().clear();
+                host::forget_parked(p);
             }
+        }
+        if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
+            p.owes_answers.set(false);
         }
         *s.kernel.slots.get_mut(&PEEK_OPEN) = next.clone();
     }
@@ -309,12 +318,22 @@ fn apply(s: &mut App, fx: Effects, before: Option<PeekRow>, next: Option<Shown>,
             // A question's keys land on its answers, as the chat's dock does (`initial_focus`);
             // an approval's on its first control.
             if let Some(o) = &next {
-                let answers = with_scope(DockScope::Peek, || {
-                    session_view::dock::question::id(s).map(|_| session_view::dock::question::initial_focus(s))
+                let (answers, unread) = with_scope(DockScope::Peek, || {
+                    (
+                        session_view::dock::question::id(s).map(|_| session_view::dock::question::initial_focus(s)),
+                        session_view::dock::shown(s).is_none(),
+                    )
                 });
                 match answers {
                     Some(key) => tx.focus(key, true),
-                    None => tx.focus_next_in(view::surface_key(s, &o.row), true),
+                    None => {
+                        // Nothing read yet: the first control holds the keyboard until the
+                        // request arrives, and a question's answers take it then (`poll`).
+                        if unread && let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
+                            p.owes_answers.set(true);
+                        }
+                        tx.focus_next_in(view::surface_key(s, &o.row), true);
+                    }
                 }
             }
         }
@@ -390,13 +409,41 @@ pub(super) fn poll(s: &mut App, tx: &mut Tx) -> bool {
         }
     }
     changed |= with_scope(DockScope::Peek, || session_view::dock::permission::sync(s));
+    land_owed_focus(s, &row, tx);
     changed
 }
 
+/// A keyed open that came before its request's body: once the face shows the request, a
+/// question's answers take the keyboard, as they would have at the open, unless the user has
+/// already taken focus out of the popover. An approval keeps the first control.
+fn land_owed_focus(s: &App, row: &PeekRow, tx: &mut Tx) {
+    let Some(p) = s.kernel.slots.try_untracked(&PEEK) else { return };
+    if !p.owes_answers.get() {
+        return;
+    }
+    let (shown, answers) = with_scope(DockScope::Peek, || {
+        (
+            session_view::dock::shown(s).is_some(),
+            session_view::dock::question::id(s).map(|_| session_view::dock::question::initial_focus(s)),
+        )
+    });
+    if !shown {
+        return;
+    }
+    p.owes_answers.set(false);
+    if let Some(key) = answers
+        && tx.focus_within(&view::surface_key(s, row))
+    {
+        tx.focus_when_shown(key, true);
+    }
+}
+
 /// What a pinned row waits on, from its family's open requests: a form is a question, else a
-/// permission an approval.
+/// permission an approval. A request known only by id (a parked server's, before its body is
+/// read) counts by its id, as the list's rows do (`source.rs`): the popover reads its body.
 pub(crate) fn waiting_of(s: &App, server: &ServerKey, session: &str) -> Option<Waiting> {
     let mut out = None;
+    let mut bodies = Vec::new();
     host::visit_pending(s, server, session, &mut |p| {
         match p {
             Pending::Form { .. } => {
@@ -405,7 +452,22 @@ pub(crate) fn waiting_of(s: &App, server: &ServerKey, session: &str) -> Option<W
             }
             Pending::Permission { .. } => out = Some(Waiting::Approval),
         }
+        bodies.push(p.id().to_owned());
         std::ops::ControlFlow::Continue(())
+    });
+    if out == Some(Waiting::Question) {
+        return out;
+    }
+    host::visit_request_ids(s, server, session, &mut |id| {
+        if bodies.iter().any(|b| b == id) {
+            std::ops::ControlFlow::Continue(())
+        } else if id.starts_with("per") {
+            out = Some(Waiting::Approval);
+            std::ops::ControlFlow::Continue(())
+        } else {
+            out = Some(Waiting::Question);
+            std::ops::ControlFlow::Break(())
+        }
     });
     out
 }

@@ -159,6 +159,32 @@ pub(crate) fn waiting(s: &App, row: &PeekRow) -> (bool, Vec<String>) {
     (!bodies.is_empty(), missing)
 }
 
+/// Visits the ids of the open requests in `session`'s family on `server`, as the sidebar knows
+/// them (its `requests` set, bodies read or not), less approvals already answered.
+pub(crate) fn visit_request_ids(s: &App, server: &ServerKey, session: &str, f: &mut dyn FnMut(&str) -> ControlFlow<()>) {
+    let mut visit = |requests: &std::collections::HashSet<(String, String)>, root_of: &dyn Fn(&str) -> String| {
+        let root = root_of(session);
+        for (owner, id) in requests {
+            if !busy_on(s, server, id) && root_of(owner) == root && f(id).is_break() {
+                return;
+            }
+        }
+    };
+    if is_active(s, server) {
+        visit(rune::Tracked::untracked(&s.requests), &|id| s.root_of(id).to_owned());
+        return;
+    }
+    let _ = s.checkout.with_parked_nav(server, |link, _, _, _, _| {
+        link.with_nav_data(|_, sessions, _, _, requests, _, _, _| {
+            if requests.is_empty() {
+                return;
+            }
+            let parents = Parents::new(sessions);
+            visit(requests, &|id| parents.root(id).to_owned());
+        })
+    });
+}
+
 fn busy_on(s: &App, server: &ServerKey, id: &str) -> bool {
     s.kernel.slots.untracked(&crate::permission::PERMISSION_SENT).for_server(server).busy(id)
 }
@@ -183,23 +209,50 @@ pub(crate) fn parked(s: &App) -> bool {
     !peek_row(s).is_some_and(|r| is_active(s, &r.server))
 }
 
-/// A session on the popover row's parked server, read through `f`.
-fn parked_session<R>(s: &App, id: &str, f: impl FnOnce(&SessionInfo) -> Option<R>) -> Option<R> {
+/// The parked server's sessions as the popover's face asks after them (each one's parent and
+/// label), by id. The face's family checks walk a request's parents on every tick and render, so
+/// the map is built once per change of that server's session list (`home_data_stamp`) rather
+/// than each hop scanning every session.
+#[derive(Default)]
+pub(super) struct ParkedSessions {
+    stamp: Option<(ServerKey, u64)>,
+    by_id: FxHashMap<Box<str>, (Option<Box<str>>, Option<String>)>,
+}
+
+/// A session on the popover row's parked server, read through `f` from [`ParkedSessions`].
+fn parked_session<R>(s: &App, id: &str, f: impl FnOnce(&(Option<Box<str>>, Option<String>)) -> Option<R>) -> Option<R> {
     let server = peek_row(s)?.server.clone();
-    s.checkout
-        .with_parked_nav(&server, |link, _, _, _, _| link.with_nav_data(|_, sessions, _, _, _, _, _, _| sessions.iter().find(|i| &*i.id == id).and_then(f)))
-        .flatten()
-        .flatten()
+    let p = s.kernel.slots.try_untracked(&PEEK)?;
+    let mut cache = p.parked.borrow_mut();
+    let stamp = s.checkout.with_parked_nav(&server, |link, _, _, _, _| link.home_data_stamp())?;
+    if cache.stamp.as_ref().is_none_or(|(k, v)| k != &server || *v != stamp) {
+        let by_id = s
+            .checkout
+            .with_parked_nav(&server, |link, _, _, _, _| {
+                link.with_nav_data(|_, sessions, _, _, _, _, _, _| {
+                    sessions.iter().map(|i| (Box::from(&*i.id), (i.parent.as_deref().map(Box::from), label(i)))).collect()
+                })
+            })
+            .flatten()
+            .unwrap_or_default();
+        *cache = ParkedSessions { stamp: Some((server, stamp)), by_id };
+    }
+    cache.by_id.get(id).and_then(f)
 }
 
 /// A session's parent on a parked server.
 pub(crate) fn parked_parent(s: &App, id: &str) -> Option<String> {
-    parked_session(s, id, |i| i.parent.as_deref().map(str::to_owned))
+    parked_session(s, id, |(parent, _)| parent.as_deref().map(str::to_owned))
 }
 
 /// A session's label on a parked server: its title, else its agent, as the chat's dock labels it.
 pub(crate) fn parked_label(s: &App, id: &str) -> Option<String> {
-    parked_session(s, id, label)
+    parked_session(s, id, |(_, label)| label.clone())
+}
+
+/// The popover closed or moved to another row: the parked sessions it read are let go.
+pub(super) fn forget_parked(p: &super::Peek) {
+    *p.parked.borrow_mut() = ParkedSessions::default();
 }
 
 /// A session's label for a subagent's request: its title, else its agent.
