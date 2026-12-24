@@ -216,11 +216,17 @@ pub(crate) fn parked(s: &App) -> bool {
 #[derive(Default)]
 pub(super) struct ParkedSessions {
     stamp: Option<(ServerKey, u64)>,
-    by_id: FxHashMap<Box<str>, (Option<Box<str>>, Option<String>)>,
+    by_id: FxHashMap<Box<str>, ParkedEntry>,
+}
+
+/// A parked session's parent and label, as [`ParkedSessions`] keeps them.
+struct ParkedEntry {
+    parent: Option<Box<str>>,
+    label: Option<String>,
 }
 
 /// A session on the popover row's parked server, read through `f` from [`ParkedSessions`].
-fn parked_session<R>(s: &App, id: &str, f: impl FnOnce(&(Option<Box<str>>, Option<String>)) -> Option<R>) -> Option<R> {
+fn parked_session<R>(s: &App, id: &str, f: impl FnOnce(&ParkedEntry) -> Option<R>) -> Option<R> {
     let server = peek_row(s)?.server.clone();
     let p = s.kernel.slots.try_untracked(&PEEK)?;
     let mut cache = p.parked.borrow_mut();
@@ -230,7 +236,7 @@ fn parked_session<R>(s: &App, id: &str, f: impl FnOnce(&(Option<Box<str>>, Optio
             .checkout
             .with_parked_nav(&server, |link, _, _, _, _| {
                 link.with_nav_data(|_, sessions, _, _, _, _, _, _| {
-                    sessions.iter().map(|i| (Box::from(&*i.id), (i.parent.as_deref().map(Box::from), label(i)))).collect()
+                    sessions.iter().map(|i| (Box::from(&*i.id), ParkedEntry { parent: i.parent.as_deref().map(Box::from), label: label(i) })).collect()
                 })
             })
             .flatten()
@@ -242,12 +248,12 @@ fn parked_session<R>(s: &App, id: &str, f: impl FnOnce(&(Option<Box<str>>, Optio
 
 /// A session's parent on a parked server.
 pub(crate) fn parked_parent(s: &App, id: &str) -> Option<String> {
-    parked_session(s, id, |(parent, _)| parent.as_deref().map(str::to_owned))
+    parked_session(s, id, |e| e.parent.as_deref().map(str::to_owned))
 }
 
 /// A session's label on a parked server: its title, else its agent, as the chat's dock labels it.
 pub(crate) fn parked_label(s: &App, id: &str) -> Option<String> {
-    parked_session(s, id, |(_, label)| label.clone())
+    parked_session(s, id, |e| e.label.clone())
 }
 
 /// The popover closed or moved to another row: the parked sessions it read are let go.
