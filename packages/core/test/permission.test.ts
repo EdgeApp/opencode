@@ -1073,6 +1073,86 @@ describe("Permission", () => {
     }),
   )
 
+  it.effect("a reject replied while assert looks up its source settles that request when it is in the batch", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const late = (messageID: string | undefined) =>
+        Effect.gen(function* () {
+          const looking = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const locate = Effect.gen(function* () {
+            yield* Deferred.succeed(looking, undefined)
+            yield* Deferred.await(release)
+            return messageID === undefined ? undefined : { type: "tool" as const, messageID, id: `toolu_${messageID}` }
+          })
+          const fiber = yield* service
+            .assert(assertion({ id: undefined, action: "shell", resources: ["ls"] }), { locate })
+            .pipe(Effect.exit, Effect.forkScoped)
+          yield* Deferred.await(looking)
+          return { fiber, release: Deferred.succeed(release, undefined) }
+        })
+      const reject = (call: string, messageID: string, message?: string) =>
+        Effect.gen(function* () {
+          const asked = yield* service.ask(
+            assertion({
+              id: Permission.ID.create(`per_${call}`),
+              source: { type: "tool", messageID, id: `toolu_${call}` },
+            }),
+          )
+          yield* service.reply({ requestID: asked.id, reply: "reject", message })
+        })
+
+      // The same message's reject, with feedback, settles the late request with that feedback.
+      const same = yield* late("msg_one")
+      yield* reject("first", "msg_one", "use rg")
+      yield* same.release
+      const corrected = yield* Fiber.join(same.fiber)
+      expect(corrected._tag).toBe("Failure")
+      if (corrected._tag === "Failure")
+        expect(Cause.squash(corrected.cause)).toMatchObject({ _tag: "Permission.CorrectedError", feedback: "use rg" })
+      expect(yield* service.list()).toEqual([])
+
+      // A lookup that finds nothing cannot tell its message, so its session's reject settles it as before lookups.
+      const unlinked = yield* late(undefined)
+      yield* reject("second", "msg_two")
+      yield* unlinked.release
+      const declined = yield* Fiber.join(unlinked.fiber)
+      expect(declined._tag).toBe("Failure")
+      if (declined._tag === "Failure") expect(Cause.squash(declined.cause)).toBeInstanceOf(Permission.DeclinedError)
+      expect(yield* service.list()).toEqual([])
+
+      // Another message's reject leaves the late request to ask.
+      const other = yield* late("msg_four")
+      yield* reject("third", "msg_three")
+      yield* other.release
+      const asked = yield* eventuallyList(service, 1)
+      expect(asked[0]?.source?.messageID).toBe("msg_four")
+      yield* Fiber.interrupt(other.fiber)
+    }),
+  )
+
+  it.effect("rejecting a linked approval also rejects its session's approval whose lookup found nothing", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const native = (call: string, source?: Permission.Source) =>
+        service
+          .assert(assertion({ id: undefined, action: "shell", resources: [`ls ${call}`] }), {
+            locate: Effect.succeed(source),
+          })
+          .pipe(Effect.exit, Effect.forkScoped)
+      const linked = yield* native("linked", { type: "tool", messageID: "msg_one", id: "toolu_linked" })
+      const unlinked = yield* native("unlinked")
+      const pending = yield* eventuallyList(service, 2)
+      const ask = pending.find((request) => request.source?.id === "toolu_linked")!
+      yield* service.reply({ requestID: ask.id, reply: "reject" })
+      expect((yield* Fiber.join(linked))._tag).toBe("Failure")
+      expect((yield* Fiber.join(unlinked))._tag).toBe("Failure")
+      expect(yield* service.list()).toEqual([])
+    }),
+  )
+
   it.effect("stores and removes saved resources for a project", () =>
     Effect.gen(function* () {
       yield* setup()

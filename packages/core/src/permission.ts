@@ -196,7 +196,27 @@ interface Pending {
   readonly request: Request
   readonly agent?: Agent.ID
   readonly deferred: Deferred.Deferred<void, DeclinedError | CancelledError | CorrectedError>
+  /** Its source lookup found nothing, so it cannot tell which of its session's batches it belongs to. */
+  readonly unlinked?: boolean
 }
+
+/** Which batch a request belongs to: a reject settles every request of its batch. */
+interface Batch {
+  readonly sessionID: string
+  readonly messageID?: string
+  readonly unlinked: boolean
+}
+
+const batchOf = (item: Pending): Batch => ({
+  sessionID: item.request.sessionID,
+  messageID: item.request.source?.messageID,
+  unlinked: item.unlinked === true,
+})
+
+// Requests of one step share a message. One whose lookup found nothing joins any batch of its session, as every
+// sourceless request did before lookups.
+const sameBatch = (a: Batch, b: Batch) =>
+  a.sessionID === b.sessionID && (a.unlinked || b.unlinked || a.messageID === b.messageID)
 
 const layer = Layer.effect(
   Service,
@@ -214,6 +234,10 @@ const layer = Layer.effect(
     let closed = false
     // Counts saved "always" rules, so an assert whose source lookup outlasted a save knows to evaluate again.
     let savedRules = 0
+    // Rejects replied while an assert is still looking up its source, so it can join its batch's reject once the
+    // lookup returns. Kept only while a lookup is open.
+    let rejects: Array<Batch & { readonly feedback?: string }> = []
+    let lookups = 0
 
     const close = Effect.gen(function* () {
       closed = true
@@ -338,11 +362,11 @@ const layer = Layer.effect(
       }
     }
 
-    const create = (request: Request, agent?: Agent.ID) =>
+    const create = (request: Request, agent?: Agent.ID, unlinked?: boolean) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
           const deferred = yield* Deferred.make<void, DeclinedError | CancelledError | CorrectedError>()
-          const item = { request, agent, deferred }
+          const item: Pending = unlinked ? { request, agent, deferred, unlinked } : { request, agent, deferred }
           if (closed) {
             yield* Deferred.fail(deferred, new CancelledError())
             return item
@@ -370,34 +394,53 @@ const layer = Layer.effect(
         const saves = savedRules
         const first = yield* evaluateInput(input)
         // Only a request the user will see looks up its source, outside the uninterruptible region below.
-        const located =
-          first.effect === "ask" && input.source === undefined && options?.locate ? yield* options.locate : undefined
-        // The lookup can take a while. An "always" reply saved meanwhile only settles requests already pending,
-        // so evaluate again when one landed; otherwise the first result stands and the hooks run once.
-        const result = savedRules === saves ? first : yield* evaluateInput(input)
-        return yield* Effect.uninterruptibleMask((restore) =>
-          Effect.gen(function* () {
-            if (result.effect === "deny") return yield* blocked(input, result)
-            if (result.effect === "allow") return
-            const item = yield* create(
-              request(located ? { ...input, source: located } : input, result),
-              input.agent,
-            ).pipe(
-              // Internal callers never supply a request ID, so a duplicate is a defect here, not caller input.
-              Effect.catchTag("Permission.AlreadyExistsError", (error) => Effect.die(error)),
-            )
-            return yield* restore(Deferred.await(item.deferred)).pipe(
-              // Raise defects so tool mapError handlers can't turn a stop into a regular tool result.
-              // SessionModelRequest recovers them. Corrections stay typed so the model gets the feedback.
-              Effect.catchTag(["Permission.DeclinedError", "Permission.CancelledError"], Effect.die),
-              Effect.ensuring(
-                Effect.sync(() => {
-                  pending.delete(item.request.id)
-                }),
-              ),
-            )
-          }),
-        )
+        const locate = first.effect === "ask" && input.source === undefined ? options?.locate : undefined
+        // The lookup stays open until the request is pending or settled, so no reject between the two is missed.
+        const mark = rejects.length
+        let open = locate !== undefined
+        if (open) lookups++
+        const release = Effect.sync(() => {
+          if (!open) return
+          open = false
+          lookups--
+          if (lookups === 0) rejects = []
+        })
+        return yield* Effect.gen(function* () {
+          const located = locate ? yield* locate : undefined
+          // The lookup can take a while. An "always" reply saved meanwhile only settles requests already pending,
+          // so evaluate again when one landed; otherwise the first result stands and the hooks run once.
+          const result = savedRules === saves ? first : yield* evaluateInput(input)
+          return yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              if (result.effect === "deny") return yield* blocked(input, result)
+              if (result.effect === "allow") return
+              // A reject of this request's batch replied during the lookup settles it too, so it never asks again.
+              const self = { sessionID: input.sessionID, messageID: located?.messageID, unlinked: !located }
+              const missed = locate ? rejects.slice(mark).find((reject) => sameBatch(reject, self)) : undefined
+              if (missed?.feedback) return yield* new CorrectedError({ feedback: missed.feedback })
+              if (missed) return yield* Effect.die(new DeclinedError())
+              const item = yield* create(
+                request(located ? { ...input, source: located } : input, result),
+                input.agent,
+                locate !== undefined && !located,
+              ).pipe(
+                // Internal callers never supply a request ID, so a duplicate is a defect here, not caller input.
+                Effect.catchTag("Permission.AlreadyExistsError", (error) => Effect.die(error)),
+              )
+              yield* release
+              return yield* restore(Deferred.await(item.deferred)).pipe(
+                // Raise defects so tool mapError handlers can't turn a stop into a regular tool result.
+                // SessionModelRequest recovers them. Corrections stay typed so the model gets the feedback.
+                Effect.catchTag(["Permission.DeclinedError", "Permission.CancelledError"], Effect.die),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    pending.delete(item.request.id)
+                  }),
+                ),
+              )
+            }),
+          )
+        }).pipe(Effect.ensuring(release))
       }),
     )
 
@@ -428,9 +471,10 @@ const layer = Layer.effect(
               input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
             )
             pending.delete(input.requestID)
+            const batch = batchOf(existing)
+            if (lookups > 0) rejects.push(input.message ? { ...batch, feedback: input.message } : batch)
             for (const [id, item] of pending) {
-              if (item.request.sessionID !== existing.request.sessionID) continue
-              if (item.request.source?.messageID !== existing.request.source?.messageID) continue
+              if (!sameBatch(batchOf(item), batch)) continue
               yield* bus.publish(Permission.Event.Replied, {
                 sessionID: item.request.sessionID,
                 requestID: item.request.id,
