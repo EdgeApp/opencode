@@ -235,17 +235,12 @@ impl session_view::dock::DockHost for App {
         session_view::dock::DockPendingStamp::NonEmpty(h.finish())
     }
     fn dock_parent(&self, id: &str) -> Option<String> {
-        if peek::peeking() && !peek::server(self).is_some_and(|k| k == self.checkout.active_untracked().as_str()) { return peek::parked_parent(self, id) }
+        if peek::peeking() && peek::parked(self) { return peek::parked_parent(self, id) }
         self.session_untracked(id).and_then(|i| i.parent.as_deref().map(str::to_owned))
     }
     fn dock_session_label(&self, id: &str) -> Option<String> {
-        let info = self.session_untracked(id)?;
-        let title = info.title.trim();
-        if !title.is_empty() {
-            return Some(title.to_owned());
-        }
-        let agent = info.agent.trim();
-        (!agent.is_empty()).then(|| opencode_kit::model::capitalize(agent))
+        if peek::peeking() && peek::parked(self) { return peek::parked_label(self, id) }
+        peek::label(self.session_untracked(id)?)
     }
     fn dock_auto_accept(&self, session: &str) -> bool {
         if peek::peeking() { return peek::auto_accept(self, session) }

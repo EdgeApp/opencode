@@ -177,15 +177,39 @@ pub(crate) fn waits(s: &App, id: &str) -> bool {
     found
 }
 
-/// A session on a parked server, for its parent and its label.
-pub(crate) fn parked_parent(s: &App, id: &str) -> Option<String> {
+/// Whether the popover's row is on a parked server (or there is no row): its sessions are read
+/// from that server's nav data, not the window's own.
+pub(crate) fn parked(s: &App) -> bool {
+    !peek_row(s).is_some_and(|r| is_active(s, &r.server))
+}
+
+/// A session on the popover row's parked server, read through `f`.
+fn parked_session<R>(s: &App, id: &str, f: impl FnOnce(&SessionInfo) -> Option<R>) -> Option<R> {
     let server = peek_row(s)?.server.clone();
     s.checkout
-        .with_parked_nav(&server, |link, _, _, _, _| {
-            link.with_nav_data(|_, sessions, _, _, _, _, _, _| sessions.iter().find(|i| &*i.id == id).and_then(|i| i.parent.as_deref().map(str::to_owned)))
-        })
+        .with_parked_nav(&server, |link, _, _, _, _| link.with_nav_data(|_, sessions, _, _, _, _, _, _| sessions.iter().find(|i| &*i.id == id).and_then(f)))
         .flatten()
         .flatten()
+}
+
+/// A session's parent on a parked server.
+pub(crate) fn parked_parent(s: &App, id: &str) -> Option<String> {
+    parked_session(s, id, |i| i.parent.as_deref().map(str::to_owned))
+}
+
+/// A session's label on a parked server: its title, else its agent, as the chat's dock labels it.
+pub(crate) fn parked_label(s: &App, id: &str) -> Option<String> {
+    parked_session(s, id, label)
+}
+
+/// A session's label for a subagent's request: its title, else its agent.
+pub(crate) fn label(info: &SessionInfo) -> Option<String> {
+    let title = info.title.trim();
+    if !title.is_empty() {
+        return Some(title.to_owned());
+    }
+    let agent = info.agent.trim();
+    (!agent.is_empty()).then(|| opencode_kit::model::capitalize(agent))
 }
 
 /// Runs `f` on the popover row's server: in place for the window's own, else checked out.
