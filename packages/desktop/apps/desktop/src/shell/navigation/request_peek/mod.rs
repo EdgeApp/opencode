@@ -333,6 +333,13 @@ pub(super) fn poll(s: &mut App, tx: &mut Tx) -> bool {
     if poll_then(s, tx) {
         return true;
     }
+    // The approval's menu leaves once the face stops showing its request (answered elsewhere, the
+    // popover closed or moved on), so its pick never answers a stale request.
+    if let Some(id) = s.popup.tag_str().and_then(|tag| tag.strip_prefix(host::MENU_TAG))
+        && !host::shows(s, id)
+    {
+        crate::popup::dismiss(s, tx);
+    }
     let (timing, due) = s.kernel.slots.try_untracked(&PEEK).map_or((false, None), |p| match &p.machine.state {
         State::Waiting { uid, since } => (true, (tx.clock() >= since + machine::OPEN_DELAY).then(|| uid.clone())),
         State::Leaving { .. } => (true, None),

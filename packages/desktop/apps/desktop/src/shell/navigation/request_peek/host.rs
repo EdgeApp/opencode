@@ -285,20 +285,36 @@ pub(crate) fn face_transition() -> Transition {
     Transition::none()
 }
 
-/// The approval's split menu, for the popover: its pick answers on the row's server.
+/// Tags the popover's approval menu with its request, so [`super::poll`] dismisses it once the
+/// face stops showing that request, as `kernel.rs`'s `poll_dock_morph` does for the chat's.
+pub(crate) const MENU_TAG: &str = "peek-permission\0";
+
+/// Whether the popover's face shows `id` and the request still waits on the row's server.
+pub(crate) fn shows(s: &App, id: &str) -> bool {
+    waits(s, id) && with_scope(DockScope::Peek, || session_view::dock::shown(s)).as_deref() == Some(id)
+}
+
+/// The approval's split menu, for the popover: its pick answers on the row's server, and only
+/// while the face still shows that request.
 pub(crate) fn permission_menu(id: &str, trigger: El) -> El {
     use crate::popup::{Align, Item, Menu, MenuButton};
     const KEY: &str = "pk-perm-options";
     let id = id.to_owned();
     trigger.key(KEY).menu_button(KEY, move |s: &mut App, tx: &mut Tx| {
+        if !shows(s, &id) {
+            return;
+        }
         let menu = Menu::new(opencode_i18n::t!("rune.permission.options"))
             .item(Item::new("once", opencode_i18n::t!("ui.permission.allowOnce")))
             .above()
             .align(Align::End)
-            .gap(6.0);
+            .gap(6.0)
+            .tag(format!("{MENU_TAG}{id}"));
         let id = id.clone();
         crate::popup::open_drawn(s, menu, KEY, tx, move |s: &mut App, picked, tx| {
-            if let Some(decision) = picked {
+            if let Some(decision) = picked
+                && shows(s, &id)
+            {
                 with_scope(DockScope::Peek, || session_view::dock::permission::decide(s, &id, decision, tx));
             }
         });
