@@ -29,12 +29,12 @@ pub(super) fn surface_key(s: &App, row: &PeekRow) -> String {
     if *rune::Tracked::untracked(&s.appearance_state.reduced_motion) { ["pk-surface-", &row.anchor].concat() } else { "pk-surface".to_owned() }
 }
 
-/// The request the face shows, by id, and whether it's a question.
+/// The request the face shows, by id, in the face's own order (a question, a secret form, then
+/// an approval), and whether it's a form rather than an approval.
 fn current(s: &App) -> Option<(String, bool)> {
-    session_view::dock::question::id(s)
-        .map(|id| (id, true))
-        .or_else(|| session_view::dock::permission::asked(s).map(|p| (p.id().to_owned(), false)))
-        .or_else(|| session_view::dock::shown(s).map(|id| (id, true)))
+    let id = session_view::dock::shown(s)?;
+    let approval = session_view::dock::permission::asked(s).is_some_and(|p| p.id() == id);
+    Some((id, !approval))
 }
 
 pub(super) fn render(s: &App, cx: &mut Cx<App>) -> Vec<El> {
