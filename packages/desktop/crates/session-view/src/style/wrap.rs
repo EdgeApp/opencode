@@ -543,7 +543,8 @@ fn code_card_overflows(c: &rune_kit::CodeFrame<'_>, overflow_frame: Option<&str>
         return false;
     }
     let needed = widest + c.inset_x();
-    if frame == "q-details-wrap" {
+    // The question header's details column, in the chat's dock or (scoped) the sidebar popover's.
+    if frame.strip_prefix(crate::dock::PEEK_KEY_PREFIX).unwrap_or(frame) == "q-details-wrap" {
         return rune::memo::layout_with(frame, move |r| r[2] > 0.0 && r[2] < needed).unwrap_or(false);
     }
     let max_w = content_w().max(0.0);

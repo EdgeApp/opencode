@@ -9,7 +9,7 @@ use rune::{Anim, Curve, Easing, El, Tx, col, el, icon, row};
 use rune_theme_opencode::icons as ic;
 
 use super::shared::{
-    COMPOSER_HEADER_CHROME, FOLD, MIN_PROMPT_W, ProgressMode, dock_narrower_than, progress, progress_w,
+    CARD_SIDES, COMPOSER_HEADER_CHROME, FOLD, MIN_PROMPT_W, ProgressMode, dock_narrower_than, progress, progress_w,
     use_compact_progress,
 };
 use crate::dock::{DockChrome, header_icon_btn, in_scope, in_scope_flag, scoped_key};
@@ -346,6 +346,7 @@ const FOLD_W: f32 = 32.0;
 /// `dock_w` is the face's width; `chrome` says whether it shows the fold and Jump.
 #[inline(never)]
 fn header_layout(total: usize, minimized: bool, chrome: DockChrome, linked: bool, dock_w: f32) -> (ProgressMode, f32, bool) {
+    let header_chrome = header_chrome(chrome);
     let fold_w = if chrome.fold { FOLD_W } else { 0.0 };
     let sibling_actions_w = if total > 1 {
         if minimized { 72.0 } else { 36.0 }
@@ -354,18 +355,25 @@ fn header_layout(total: usize, minimized: bool, chrome: DockChrome, linked: bool
     } else {
         28.0 + fold_w
     } + if chrome.jump && linked { JUMP_W } else { 0.0 };
-    let progress_mode = if total > 1 && use_compact_progress(total, COMPOSER_HEADER_CHROME + sibling_actions_w + MIN_PROMPT_W, dock_w) {
+    let progress_mode = if total > 1 && use_compact_progress(total, header_chrome + sibling_actions_w + MIN_PROMPT_W, dock_w) {
         ProgressMode::Compact { show_counter: true }
     } else {
         ProgressMode::Dashes
     };
     let actions_w = sibling_actions_w + if total > 1 { progress_w(total, progress_mode) } else { 0.0 };
-    (progress_mode, actions_w, dock_narrower_than(COMPOSER_HEADER_CHROME + actions_w + MIN_PROMPT_W, dock_w))
+    (progress_mode, actions_w, dock_narrower_than(header_chrome + actions_w + MIN_PROMPT_W, dock_w))
+}
+
+/// The card's side padding and the header's gap, less the sides a bare face (`DockChrome::framed`
+/// off, the popover) doesn't pad.
+fn header_chrome(chrome: DockChrome) -> f32 {
+    if chrome.framed { COMPOSER_HEADER_CHROME } else { COMPOSER_HEADER_CHROME - CARD_SIDES }
 }
 
 pub(super) fn prompt_width(total: usize, minimized: bool, chrome: DockChrome, linked: bool, dock_w: f32) -> f32 {
     let (_, actions_w, stacked) = header_layout(total, minimized, chrome, linked, dock_w);
-    let chrome_w = if stacked { 28.0 } else { COMPOSER_HEADER_CHROME + actions_w };
+    let sides = if chrome.framed { CARD_SIDES } else { 0.0 };
+    let chrome_w = if stacked { sides } else { header_chrome(chrome) + actions_w };
     (dock_w - chrome_w).max(MIN_PROMPT_W)
 }
 
@@ -418,9 +426,9 @@ fn header_frame(p: &Pal, stacked: bool, minimized: bool, tint: bool, details: El
         .child(tint_bg);
     if stacked {
         base.child(row().key("q-header-bar").w_full().justify_end().child(actions))
-            .child(col().key("q-details-wrap").w_full().min_w(0.0).child(details))
+            .child(col().key(crate::dock::scoped_key("q-details-wrap").into_owned()).w_full().min_w(0.0).child(details))
     } else {
-        base.child(col().key("q-details-wrap").grow(1.0).shrink().min_w(0.0).child(details))
+        base.child(col().key(crate::dock::scoped_key("q-details-wrap").into_owned()).grow(1.0).shrink().min_w(0.0).child(details))
             .child(actions)
     }
 }

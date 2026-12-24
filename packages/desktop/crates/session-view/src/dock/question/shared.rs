@@ -22,8 +22,10 @@ const COUNTER: TextStyle = TextStyle::new(12.0, 440.0).lh(20.0).features("\"tnum
 /// Maximum questions drawn as individual clickable dashes (`20 pt` + `2 pt` gap each) even on wide
 /// docks before switching to the compact stepper/counter.
 const MAX_PROGRESS_DASHES: usize = 8;
-/// Horizontal padding on the Composer body card (`pl(16) + pr(12)`) and header gap (`12`).
-pub(super) const COMPOSER_HEADER_CHROME: f32 = 28.0 + 12.0;
+/// Horizontal padding on the Composer body card (`pl(16) + pr(12)`).
+pub(super) const CARD_SIDES: f32 = 28.0;
+/// Horizontal padding on the Composer body card and header gap (`12`).
+pub(super) const COMPOSER_HEADER_CHROME: f32 = CARD_SIDES + 12.0;
 /// Minimum readable width reserved for the question prompt beside header actions before switching
 /// to compact progress or stacking actions above the prompt.
 pub(super) const MIN_PROMPT_W: f32 = 148.0;
