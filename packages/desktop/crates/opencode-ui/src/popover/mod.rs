@@ -180,6 +180,14 @@ fn surface_inner<S: 'static>(p: &Pal, look: Look, key: String, label: String) ->
 }
 
 fn surface_shell(p: &Pal, look: Look, key: String, label: String) -> El {
+    surface_look(p, look, key, label)
+        // Its height and rows follow a filter in the keystroke, and what it holds comes and goes
+        // with it, in commits that play its entrance or exit.
+        .motion(rune::Spring::NONE)
+        .instant_changes()
+}
+
+fn surface_look(p: &Pal, look: Look, key: String, label: String) -> El {
     col()
         .key(key)
         .role("menu")
@@ -189,10 +197,19 @@ fn surface_shell(p: &Pal, look: Look, key: String, label: String) -> El {
         .elevate(p.floating)
         .clip_soft(0.0)
         .transition(Transition::none())
-        // Its height and rows follow a filter in the keystroke, and what it holds comes and goes
-        // with it, in commits that play its entrance or exit.
-        .motion(rune::Spring::NONE)
-        .instant_changes()
+}
+
+/// [`surface`] for a popover that holds a form rather than a list a keystroke filters: its
+/// geometry (its height as what it holds changes, its place as its anchor moves) eases on
+/// `spring` and its children follow, where `surface` lands every change in its commit.
+/// `Spring::NONE` lands them at once, as under software rendering.
+#[inline]
+pub fn form_surface<S: 'static>(p: &Pal, look: Look, key: impl Into<String>, label: impl Into<String>, spring: rune::Spring) -> El {
+    form_surface_inner::<S>(p, look, key.into(), label.into(), spring)
+}
+
+fn form_surface_inner<S: 'static>(p: &Pal, look: Look, key: String, label: String, spring: rune::Spring) -> El {
+    surface_look(p, look, key, label).motion(spring).on_press(|_: &mut S| {})
 }
 
 /// Puts `surface` on `side` of the element keyed `anchor`, `gap` away. It flips when it doesn't
@@ -228,6 +245,13 @@ pub fn scrim_with<S: 'static>(
         motion::closing(knobs(s), tx);
         close(s, tx);
     })
+}
+
+/// A window-sized layer under the popover whose press runs `close`, which commits the popover's
+/// own exit (where [`scrim_with`] follows the Popover knobs).
+#[inline]
+pub fn scrim_then<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    scrim_base(key.into()).on_press(close)
 }
 
 fn scrim_base(key: String) -> El {

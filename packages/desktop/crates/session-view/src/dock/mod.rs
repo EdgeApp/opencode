@@ -5,8 +5,11 @@
 
 use std::ops::ControlFlow;
 
+use std::borrow::Cow;
+use std::cell::Cell;
+
 use opencode_kit::model::Pending;
-use rune::{Color, El, KeyEvent, Shadow, SpringPair, TextStyle, Transition, Tx, row, text};
+use rune::{Color, El, KeyEvent, Shadow, SpringPair, TextEdit, TextStyle, Transition, Tx, el, row, text};
 
 use crate::composer::ComposerHost;
 use crate::focus::FocusExt;
@@ -19,6 +22,113 @@ pub mod question;
 pub mod secret;
 
 pub use question::Dock;
+
+/// Which dock a call is for: the chat's, standing in the composer's place, or the one a sidebar
+/// row's request popover draws (`Peek`), which shows another session's request with its own
+/// picks. A host that draws both answers [`DockHost`]'s calls for the dock [`scope`] names: the
+/// popover renders its face inside [`with_scope`], and every handler the dock builds runs in
+/// the scope it was built in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DockScope {
+    #[default]
+    Chat,
+    Peek,
+}
+
+thread_local! {
+    static SCOPE: Cell<DockScope> = const { Cell::new(DockScope::Chat) };
+}
+
+/// The dock the current render or handler is for.
+#[inline]
+pub fn scope() -> DockScope {
+    SCOPE.get()
+}
+
+/// Runs `f` for the dock `scope` names, then restores the one before.
+pub fn with_scope<R>(scope: DockScope, f: impl FnOnce() -> R) -> R {
+    struct Restore(DockScope);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPE.set(self.0);
+        }
+    }
+    let _restore = Restore(SCOPE.replace(scope));
+    f()
+}
+
+/// The prefix the popover's dock puts on the element keys the window looks up by name (focus,
+/// layout reads, scroll state), so they never collide with the chat's dock on screen beside it.
+pub const PEEK_KEY_PREFIX: &str = "pk-";
+
+/// `base` as an element key in the current [`scope`].
+#[inline]
+pub fn scoped_key(base: &str) -> Cow<'_, str> {
+    match scope() {
+        DockScope::Chat => Cow::Borrowed(base),
+        DockScope::Peek => Cow::Owned([PEEK_KEY_PREFIX, base].concat()),
+    }
+}
+
+/// `key` with the current [`scope`]'s prefix taken off, for matching a focused key by name.
+#[inline]
+pub fn unscoped_key(key: &str) -> &str {
+    match scope() {
+        DockScope::Chat => key,
+        DockScope::Peek => key.strip_prefix(PEEK_KEY_PREFIX).unwrap_or(key),
+    }
+}
+
+/// A handler that runs in the scope it was built in.
+pub(crate) fn in_scope<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> impl Fn(&mut S, &mut Tx) + 'static {
+    let at = scope();
+    move |s: &mut S, tx: &mut Tx| with_scope(at, || f(s, tx))
+}
+
+/// [`in_scope`] for a hover or focus change.
+pub(crate) fn in_scope_flag<S: 'static>(f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> impl Fn(&mut S, bool, &mut Tx) + 'static {
+    let at = scope();
+    move |s: &mut S, on: bool, tx: &mut Tx| with_scope(at, || f(s, on, tx))
+}
+
+/// [`in_scope`] for a key handler.
+pub(crate) fn in_scope_key<S: 'static>(
+    f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
+) -> impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static {
+    let at = scope();
+    move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| with_scope(at, || f(s, ev, tx))
+}
+
+/// [`in_scope`] for a field's edit binding.
+pub(crate) fn in_scope_edit<S: 'static, F>(f: F) -> impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static
+where
+    F: for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
+{
+    let at = scope();
+    move |s: &mut S| {
+        let prev = SCOPE.replace(at);
+        let out = f(s);
+        SCOPE.set(prev);
+        out
+    }
+}
+
+/// What a dock face draws around itself. The chat's dock draws all of it; a popover that is
+/// itself the card draws the face bare, with no fold (which means something only above the
+/// composer) and no Jump (its footer has one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DockChrome {
+    /// The face's own card: its corners, fill and raised elevation.
+    pub framed: bool,
+    /// The question's fold control and folding from its header.
+    pub fold: bool,
+    /// Jump to question / request in the face.
+    pub jump: bool,
+}
+
+impl DockChrome {
+    pub const FULL: DockChrome = DockChrome { framed: true, fold: true, jump: true };
+}
 
 // `button.css:21` sets `font-variant-numeric: tabular-nums` on `button-v2` labels.
 pub(crate) const BUTTON: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04).features("\"tnum\"");
@@ -78,6 +188,9 @@ pub trait DockHost: ComposerHost {
     /// Sends form `id`'s answer (`Dock::answer`).
     fn dock_submit_form(&mut self, id: &str);
     fn dock_dismiss_form(&mut self, id: &str);
+    /// Scrolls the chat to the message holding request `form_or_request_id` (its `metadata.tool` or
+    /// permission `source`); the dock offers Jump only for a request that carries that link.
+    fn dock_jump(&mut self, _tx: &mut Tx, _form_or_request_id: &str) {}
     /// Saves a write-only environment secret and replies to its waiting `env-secret` form.
     fn dock_save_secret(&mut self, _req: secret::SaveRequest, _tx: &mut Tx) {}
     /// Whether request `id` still waits.
@@ -106,6 +219,26 @@ pub trait DockHost: ComposerHost {
     /// The height of the pane the dock sits in, which a long question keeps to part of.
     fn dock_pane_h(&self) -> Option<f32> {
         ["story-session", "panel"].into_iter().find_map(|k| rune::memo::layout_with(k, |r| r[3]))
+    }
+    /// The session whose requests the dock shows (the open one by default).
+    fn dock_session(&self) -> Option<&str> {
+        <Self as crate::TimelineHost>::active_session_id(self)
+    }
+    /// How wide the dock's face lays out, for the question's text and its header's actions.
+    fn dock_width(&self) -> f32 {
+        crate::style::dock_w()
+    }
+    /// The tallest the question's face gets, its answers scrolling inside.
+    fn dock_max_h(&self) -> Option<f32> {
+        question::default_max_h(self)
+    }
+    /// What the face draws around itself.
+    fn dock_chrome(&self) -> DockChrome {
+        DockChrome::FULL
+    }
+    /// How a face, its options and its cards arrive and leave.
+    fn dock_face_transition(&self) -> Transition {
+        face_transition(<Self as crate::TimelineHost>::knobs(self))
     }
 }
 
@@ -183,6 +316,13 @@ pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
 pub fn face_transition(k: &rune_knobs::Knobs) -> Transition {
     Transition::asymmetric(Transition::offset(0.0, knobs::value(k, &knobs::FACE_RISE)).combined(Transition::opacity()), Transition::opacity())
         .springs(SpringPair { enter: knobs::spring(k, &knobs::FACE_IN), exit: knobs::spring(k, &knobs::FADE_OUT) })
+}
+
+/// The dock's visible icon button (`q-dismiss`, `q-minimize` folded, `q-jump`, `perm-jump`):
+/// 28 pt, radius 6, its label as a tooltip above it.
+pub(super) fn header_icon_btn(p: &Pal, key: &str, label: &'static str, glyph: El, live: bool) -> El {
+    let b = el().key(scoped_key(key).into_owned()).role("button").label(label).size(28.0, 28.0).radius(6.0).center().child(glyph);
+    if live { b.focus_default(p).help(label).help_above().hover(p.hover).press(p.pressed) } else { b.opacity(0.5).disabled(true).focusable(false) }
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -64,6 +64,30 @@ fn sidebar_rows(s: &mut App, time: bool, project: bool, server: bool) {
     (nav.show_time, nav.show_project, nav.show_server) = (time, project, server);
 }
 
+/// The Recent sidebar with a waiting approval (`ses_fx0008`) and a waiting question (`ses_fx0001`,
+/// a second behind it with `two`), their bodies applied as the server sends them; `open` opens the
+/// request popover on that session's row.
+#[cfg(not(target_arch = "wasm32"))]
+fn sidebar_request(s: &mut App, two: bool, open: Option<&str>) {
+    sidebar_rows(s, false, false, false);
+    let keys: &[&str] = if two { &["sidebar_question", "sidebar_question_2"] } else { &["sidebar_question"] };
+    let perm = s.fixture_run.fixture["sidebar_permission"].clone();
+    s.apply_event("permission.asked", &perm);
+    for k in keys {
+        let q = s.fixture_run.fixture[*k].clone();
+        s.apply_event("form.created", &q);
+    }
+    if two {
+        // The fixture has no server to take the answers: it settles them at 2.0 s and 3.3 s, just
+        // after a script presses the popover's Send (`pk-q-next`) at 1.9 s and 3.2 s.
+        let replied = |id: &str| serde_json::json!({ "id": id, "sessionID": "ses_fx0001aaaaaaaaaaaaaaaaaa" });
+        *s.fixture_run.playback = [(2.0, "form.replied".into(), replied("frm_fx0101")), (3.3, "form.replied".into(), replied("frm_fx0102"))].into();
+    }
+    if let Some(id) = open {
+        crate::shell::navigation::request_peek::scene_open(s, id);
+    }
+}
+
 /// The Recent sidebar with three sessions hidden (forever, for a day, until reply), its Hidden
 /// section folded or `open`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,6 +211,14 @@ const ORDER: &[&str] = &[
     "question-composer-many",
     "question-morph",
     "question-long",
+    "question-jump",
+    "permission-jump",
+    "question-unlinked",
+    "sidebar-request",
+    "sidebar-request-question",
+    "sidebar-request-approval",
+    "sidebar-request-two",
+    "sidebar-request-actions",
     "sidebar-closed",
     "layout-side-tabs",
     "tab-overflow",
@@ -257,6 +289,18 @@ rune_register::register!(SCENE_LIST: Scene = [
         }
     }),
     ("sidebar-rows-none", |s| sidebar_rows(s, false, false, false)),
+    // Waiting rows answer from the sidebar: hover, press the status dot, or Right Arrow.
+    ("sidebar-request", |s| sidebar_request(s, false, None)),
+    ("sidebar-request-question", |s| sidebar_request(s, false, Some("ses_fx0001aaaaaaaaaaaaaaaaaa"))),
+    ("sidebar-request-approval", |s| sidebar_request(s, false, Some("ses_fx0008aaaaaaaaaaaaaaaaaa"))),
+    ("sidebar-request-two", |s| sidebar_request(s, true, None)),
+    // Row actions on and the approval's session pinned: the bars lead with the request action.
+    ("sidebar-request-actions", |s| {
+        sidebar_request(s, false, None);
+        s.settings.new_navigation.row_actions = opencode_feature_settings::new_navigation::RowAction::ALL.to_vec();
+        let srv = crate::servers::runtime::active(s).clone();
+        crate::tabs::pins::update(s, |d| d.pin(crate::tabs::pins::PinRef::new(srv, "ses_fx0008aaaaaaaaaaaaaaaaaa")));
+    }),
     ("sidebar-recent-pinned", |s| {
         sidebar_rows(s, false, false, false);
         pin_two(s);

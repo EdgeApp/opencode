@@ -909,6 +909,58 @@ describe("V2 mini transport", () => {
     await transport.close()
   })
 
+  test("shows a native Claude approval on the tool part its source names", async () => {
+    const events = feed()
+    events.push(connected())
+    const sourceMessage = {
+      id: "msg_native",
+      type: "assistant" as const,
+      agent: "build",
+      model: { providerID: "claude-agent", id: "haiku" },
+      content: [
+        canonicalToolPart(
+          "shell",
+          { status: "running" as const, input: { command: "ls" }, metadata: {} },
+          "toolu_bash",
+        ),
+      ],
+      time: { created: 1 },
+    }
+    // Claude Code's own approval, linked to its call as OpenCode's tools link theirs
+    const permission: PermissionRequest = {
+      id: "per_native",
+      sessionID: "ses_1",
+      action: "shell",
+      resources: ["ls"],
+      metadata: { "claude-agent": { tool: "Bash", input: { command: "ls" }, suggestions: [] } },
+      source: { type: "tool", messageID: "msg_native", id: "toolu_bash" },
+    }
+    const client = sdk({
+      streams: [events],
+      permissions: { ses_1: [permission] },
+      messages: { ses_1: [sourceMessage] },
+    })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+    })
+    const shown = () =>
+      ui.events.find(
+        (event) =>
+          event.type === "stream.view" && event.view.type === "permission" && event.view.request.id === permission.id,
+      )
+    while (!shown()) await Bun.sleep(0)
+
+    // The chat's own message already holds the call, so the request resolves to that tool part.
+    expect(shown()).toMatchObject({
+      view: { request: { tool: { id: "toolu_bash", name: "shell", state: { input: { command: "ls" } } } } },
+    })
+    await transport.close()
+  })
+
   test("reduces nested form owners idempotently and filters global events by directory", async () => {
     const events = feed()
     events.push(connected())

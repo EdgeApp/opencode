@@ -13,9 +13,11 @@ use opencode_ui::focus::split_half;
 use rune::{Direction, El, TextStyle, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
-use super::{DockHost, Variant, button, face_transition, ops};
+use super::{DockChrome, DockHost, Variant, button, ops, scoped_key};
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
+
+mod jump;
 
 const HINT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 /// Queue position (`1 of 3`): muted tabular digits so width stays steady as the queue drains.
@@ -289,15 +291,15 @@ fn permission_card_frame(
     said: String,
     mut details: Option<El>,
     script: Option<El>,
-    source: Option<El>,
+    (source, jump): (Option<El>, Option<El>),
     (deny, approve): (El, El),
-    fade: rune::Transition,
+    (fade, chrome): (rune::Transition, DockChrome),
 ) -> El {
     let queue_counter = (total > 1)
         .then(|| opencode_i18n::t!("rune.permission.queue", current = 1, total = total));
-    let heading = title.key("permission-title").shrink().min_w(0.0).wrap_anywhere();
+    let heading = title.key(scoped_key("permission-title").into_owned()).shrink().min_w(0.0).wrap_anywhere();
     let mut prompt = row()
-        .key("permission-prompt")
+        .key(scoped_key("permission-prompt").into_owned())
         .grow(1.0)
         .min_w(156.0)
         .gap(8.0)
@@ -324,7 +326,7 @@ fn permission_card_frame(
     let footer = row().key("permission-footer").w_full().flex_wrap().justify_end().gap(8.0).center_y();
     let mut header = None;
     let mut footer = if let Some(source) = source {
-        let heading = row().center_y().gap(8.0).child(prompt).child(source);
+        let heading = row().center_y().gap(8.0).child(prompt).child(source).children(jump);
         if let Some(script) = script {
             header = Some(heading.w_full());
             let body = col().grow(1.0).min_w(0.0).gap(10.0).children(details).child(script);
@@ -337,7 +339,7 @@ fn permission_card_frame(
             footer.child(heading.grow(1.0).min_w(250.0))
         }
     } else {
-        footer.child(prompt)
+        footer.child(prompt.children(jump))
     };
     footer = footer.child(
         row()
@@ -348,25 +350,28 @@ fn permission_card_frame(
             .child(deny)
             .child(approve),
     );
-    col()
-        .key(PERMISSION_FOCUS)
+    let card = col()
+        .key(scoped_key(PERMISSION_FOCUS).into_owned())
         .role("region")
-        .labelled_by("permission-title")
+        .labelled_by(scoped_key("permission-title").into_owned())
         .description(said)
         .focusable(true)
         .tab_index(-1)
         .landmark_entry()
         .w_full()
-        .padding(12.0)
-        .gap(10.0)
-        .radius(crate::composer::RADIUS)
-        .fill(crate::composer::composer_fill(p))
-        .box_shadow(Pal::ring_out(p.bg_base))
-        .elevate(p.raised)
-        .transition(fade)
-        .children(header)
-        .children(details)
-        .child(footer)
+        .gap(10.0);
+    // A popover that is itself the card draws the face bare (`DockChrome::framed`), its sides on
+    // the popover's own padding so its text shares the popover's left edge.
+    let card = if chrome.framed {
+        card.padding(12.0)
+            .radius(crate::composer::RADIUS)
+            .fill(crate::composer::composer_fill(p))
+            .box_shadow(Pal::ring_out(p.bg_base))
+            .elevate(p.raised)
+    } else {
+        card.py(12.0)
+    };
+    card.transition(fade).children(header).children(details).child(footer)
 }
 
 /// The approval covers future runs of the named automation rather than a single invocation.
@@ -573,10 +578,8 @@ mod face_ops {
 
     use opencode_kit::model::{AutomationTrigger, Pending};
     use rune::{El, Tx};
-    use rune_knobs::Knobs;
 
     use super::decide;
-    use crate::TimelineHost;
     use crate::dock::{BoundRequest, Dock, DockHost, ops};
     use crate::palette::Pal;
 
@@ -586,13 +589,15 @@ mod face_ops {
         fn schedule(&self, trigger: &AutomationTrigger) -> String;
         fn pane_h(&self) -> Option<f32>;
         fn build_scroller(&self, p: &Pal, key: &str, vp: El, list: El) -> El;
-        fn knobs(&self) -> &Knobs;
         fn busy(&self, id: &str) -> bool;
         fn capture_bound(&self, id: &str, session: &str) -> Rc<BoundRequest>;
         fn dock(&self) -> &Dock;
         fn wire_answer(&self, b: El, bound: Rc<BoundRequest>, decision: &'static str) -> El;
         fn wire_details(&self, b: El, bound: Rc<BoundRequest>) -> El;
         fn permission_menu(&self, id: &str, arrow: El) -> El;
+        fn jump_button(&self, p: &Pal, bound: Rc<BoundRequest>, live: bool) -> El;
+        fn face_transition(&self) -> rune::Transition;
+        fn chrome(&self) -> crate::dock::DockChrome;
     }
 
     const _: Option<&dyn PermFaceOps> = None;
@@ -603,34 +608,44 @@ mod face_ops {
         fn schedule(&self, trigger: &AutomationTrigger) -> String {
             <S as DockHost>::dock_automation_schedule(self, trigger)
         }
-        fn pane_h(&self) -> Option<f32> { <S as DockHost>::dock_pane_h(self) }
+        // In the popover the face's own tallest bounds it, not the chat pane behind it: three
+        // quarters of it, so a script and its patterns (0.7 of that) leave the title and the
+        // buttons in view.
+        fn pane_h(&self) -> Option<f32> {
+            match crate::dock::scope() {
+                crate::dock::DockScope::Peek => <S as DockHost>::dock_max_h(self).map(|h| h * 0.75),
+                crate::dock::DockScope::Chat => <S as DockHost>::dock_pane_h(self),
+            }
+        }
         fn build_scroller(&self, p: &Pal, key: &str, vp: El, list: El) -> El {
             crate::scroller::scroller(key).always_visible().build::<S>(p, vp, list)
         }
-        fn knobs(&self) -> &Knobs { <S as TimelineHost>::knobs(self) }
         fn busy(&self, id: &str) -> bool { <S as DockHost>::dock_busy(self, id) }
         fn capture_bound(&self, id: &str, session: &str) -> Rc<BoundRequest> {
             ops::bound_capture(self, id, session)
         }
         fn dock(&self) -> &Dock { <S as DockHost>::dock(self) }
         fn wire_answer(&self, b: El, bound: Rc<BoundRequest>, decision: &'static str) -> El {
-            b.on_press(move |s: &mut S, tx: &mut Tx| {
+            b.on_press(crate::dock::in_scope(move |s: &mut S, tx: &mut Tx| {
                 if ops::perm_matches_bound(s, &bound) {
                     decide(s, &bound.id, decision, tx);
                 }
-            })
+            }))
         }
         fn wire_details(&self, b: El, bound: Rc<BoundRequest>) -> El {
-            b.on_press(move |s: &mut S, tx: &mut Tx| {
+            b.on_press(crate::dock::in_scope(move |s: &mut S, tx: &mut Tx| {
                 if ops::perm_matches_bound(s, &bound) {
                     super::step(&mut s.dock_mut().permission, super::QueueEvent::ToggleDetails);
                     tx.animated();
                 }
-            })
+            }))
         }
         fn permission_menu(&self, id: &str, arrow: El) -> El {
             <S as DockHost>::dock_permission_menu(self, id, arrow)
         }
+        fn jump_button(&self, p: &Pal, bound: Rc<BoundRequest>, live: bool) -> El { super::jump::button::<S>(p, bound, live) }
+        fn face_transition(&self) -> rune::Transition { <S as DockHost>::dock_face_transition(self) }
+        fn chrome(&self) -> crate::dock::DockChrome { <S as DockHost>::dock_chrome(self) }
     }
 }
 
@@ -646,6 +661,7 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
             input,
             can_save,
             automation,
+            tool,
             ..
         },
         total,
@@ -676,13 +692,13 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
         said.push_str(code);
         let vp = col().w_full().max_h(limit * 0.75).scroll_edge_fade(12.0);
         let body = detail_row(p, &action, lines.len(), code.to_owned(), Detail::Code);
-        s.build_scroller(p, "permission-script", vp, body)
+        s.build_scroller(p, &scoped_key("permission-script"), vp, body)
     });
     let details = (!lines.is_empty()).then(|| {
         let height = if script.is_some() { limit.min(PATTERNS_MAX_H * 0.5) } else { limit };
         let (vp, list) = permission_patterns_list(p, &action, lines, height);
-        let scroll = s.build_scroller(p, "permission-patterns", vp, list);
-        col().key(format!("permission-{id}")).w_full().transition(face_transition(s.knobs())).child(scroll)
+        let scroll = s.build_scroller(p, &scoped_key("permission-patterns"), vp, list);
+        col().key(format!("permission-{id}")).w_full().transition(s.face_transition()).child(scroll)
     });
     let live = !s.busy(&id);
     let bound = s.capture_bound(&id, &session);
@@ -691,7 +707,7 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
         bound: std::rc::Rc::clone(&bound),
     }));
     let answer = |key: &str, label: &str, variant: Variant, decision: &'static str| {
-        let b = button(p, key, label, variant, None, live);
+        let b = button(p, &scoped_key(key), label, variant, None, live);
         if live { s.wire_answer(b, std::rc::Rc::clone(&bound), decision) } else { b }
     };
     let deny = answer("perm-deny", t!("ui.permission.deny"), Variant::Neutral, "reject");
@@ -707,7 +723,7 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
         permission_split_row(p, main, arrow)
     };
     let source = source.map(|label| {
-        let button = row().key("perm-details").role("button")
+        let button = row().key(scoped_key("perm-details").into_owned()).role("button")
             .label(if code.is_some() { label.clone() } else { t!("rune.permission.detailsFor", action = action.as_str()) })
             .expanded(expanded).gap(4.0).center_y().max_w(176.0).shrink().min_w(0.0).radius(4.0)
             .child(text(label).font(HINT).color(p.muted).wrap_anywhere().shrink().min_w(0.0).dir(Direction::Ltr))
@@ -716,8 +732,10 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
         if !live {
             return button.disabled(true).focusable(false);
         }
-        s.wire_details(button.focus_default(p).hover(p.hover).press(p.pressed), bound)
+        s.wire_details(button.focus_default(p).hover(p.hover).press(p.pressed), std::rc::Rc::clone(&bound))
     });
+    let chrome = s.chrome();
+    let jump = (chrome.jump && tool.is_some()).then(|| s.jump_button(p, bound, live));
     // Keep the entire permission identifier visible, even in a narrow pane.
     let heading = match input.as_deref() {
         Some(PermissionInput::Publish { .. }) => text(title).max_lines(3),
@@ -730,9 +748,9 @@ fn face_inner(s: &dyn face_ops::PermFaceOps, p: &Pal) -> Option<Vec<El>> {
         said,
         details,
         script,
-        source,
+        (source, jump),
         (deny, approve),
-        face_transition(s.knobs()),
+        (s.face_transition(), chrome),
     );
     Some(vec![card])
 }

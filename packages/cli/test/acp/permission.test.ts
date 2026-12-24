@@ -98,6 +98,33 @@ describe("acp permissions over the wire", () => {
     ])
   })
 
+  test("maps a native Claude approval to the tool call its source names", async () => {
+    await using acp = await startSession({
+      onPrompt: ({ sessionID, id }) =>
+        turn(
+          sessionID,
+          id,
+          toolStarted(sessionID, "toolu_bash", "shell"),
+          toolCalled(sessionID, "toolu_bash", { command: "ls" }),
+          // Claude Code's own approval, linked to its call as OpenCode's tools link theirs
+          permissionAsked(sessionID, "perm_native", {
+            action: "shell",
+            save: ["ls"],
+            metadata: { "claude-agent": { tool: "Bash", input: { command: "ls" }, suggestions: [] } },
+            source: { type: "tool", messageID: "msg_native", id: "toolu_bash" },
+          }),
+        ),
+      permission: allowOnce,
+    })
+
+    expect(await acp.prompt(acp.sessionId, "hello")).toMatchObject({ stopReason: "end_turn" })
+    expect(acp.permissions[0]).toMatchObject({
+      sessionId: acp.sessionId,
+      toolCall: { toolCallId: "toolu_bash", status: "pending", title: "ls", kind: "execute" },
+    })
+    expect(decisions(acp)).toEqual([["perm_native", "once"]])
+  })
+
   test("omits Always allow when a permission request has no save patterns", async () => {
     await using acp = await startSession({
       onPrompt: ({ sessionID, id }) =>

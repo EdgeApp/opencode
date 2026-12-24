@@ -226,7 +226,14 @@ impl HostGate {
 }
 
 fn eval_host_gate(decision: Decision) -> HostGate {
-    if !decision.allowed() || decision == Decision::OptedIn {
+    if !decision.allowed() {
+        return HostGate::Policy(decision);
+    }
+    // A build compiled without the updater stays without it, a harness's opt-in included.
+    if config::updater_compiled_off() {
+        return HostGate::EnvDisabled;
+    }
+    if decision == Decision::OptedIn {
         return HostGate::Policy(decision);
     }
     if config::env_autoupdate_disabled() {
@@ -329,6 +336,9 @@ fn log_suppressed_once(gate: HostGate) {
             "scratch root (RUNE_DIRS_ROOT); set OPENCODE_RUNE_ALLOW_HARNESS_UPDATES=1 or debug OPENCODE_RUNE_UPDATE_FEED to opt in"
         }
         HostGate::PackageManaged => "package-managed install (Nix)",
+        HostGate::EnvDisabled if config::updater_compiled_off() => {
+            "compiled off with OPENCODE_RUNE_DISABLE_UPDATER=1"
+        }
         HostGate::EnvDisabled => "disabled via OPENCODE_DISABLE_AUTOUPDATE",
         HostGate::Policy(_) => return,
     };

@@ -16,8 +16,8 @@ pub fn form(host: &dyn QuestionHost) -> Value {
     form_from_fixture(host.fixture_question().unwrap_or(&empty))
 }
 
-/// Three questions, the first a pick-any with nine long answers, using `fixture`'s `id` and
-/// `sessionID`.
+/// Three questions, the first a pick-any with nine long answers, using `fixture`'s `id`,
+/// `sessionID` and `metadata` (its `tool` link to the message that asked).
 pub fn form_from_fixture(fixture: &Value) -> Value {
     let options = |list: &[(&str, &str)]| {
         list.iter()
@@ -27,6 +27,7 @@ pub fn form_from_fixture(fixture: &Value) -> Value {
     json!({
         "id": fixture["id"],
         "sessionID": fixture["sessionID"],
+        "metadata": fixture["metadata"],
         "title": "",
         "fields": [
             {

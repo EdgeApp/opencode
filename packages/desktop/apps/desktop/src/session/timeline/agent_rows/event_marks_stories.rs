@@ -341,7 +341,7 @@ fn icon_tiles(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
         input: None,
         can_save: true,
         automation: None,
-        required: true,
+        required: true, tool: None,
     });
     s.kernel.slots.get_mut(&crate::subagents::SHELLS).push_running(opencode_feature_subagents::Shell {
         id: "sh_tiles_run".into(),
@@ -448,7 +448,7 @@ fn running_stack(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
         input: None,
         can_save: true,
         automation: None,
-        required: true,
+        required: true, tool: None,
     });
     let sub = |k: usize, agent: &str, title: &str, status, metadata: Value| {
         tool(k, "subagent", status, json!({ "agent": agent, "description": title, "background": true }), metadata)
@@ -491,7 +491,7 @@ fn lifecycle_and_rhythm(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind
         input: None,
         can_save: true,
         automation: None,
-        required: true,
+        required: true, tool: None,
     });
     let sub = |k: usize, agent: &str, title: &str, status, metadata: Value| {
         tool(k, "subagent", status, json!({ "agent": agent, "description": title, "background": true }), metadata)

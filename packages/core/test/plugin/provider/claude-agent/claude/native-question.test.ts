@@ -1,8 +1,10 @@
 import { describe, expect } from "bun:test"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { Form } from "@opencode/core/form"
+import { CallLink } from "@opencode/core/plugin/provider/claude-agent/tools/call-link"
 import type { NativePermission } from "@opencode/core/plugin/provider/claude-agent/tools/native-permission"
 import { NativeQuestion } from "@opencode/core/plugin/provider/claude-agent/tools/native-question"
+import type { ClaudeSessions } from "@opencode/core/plugin/provider/claude-agent/claude/sessions"
 import { Effect, Exit, Scope } from "effect"
 import { it } from "../../../../lib/effect"
 import { FakeClaude } from "../lib/fake-claude"
@@ -36,9 +38,10 @@ function script(dismissed: { readonly withoutResult?: boolean } = {}) {
 }
 
 // OpenCode's permission check and form, answering every form with `state`
-function ask(state: Form.TerminalState) {
+function ask(state: Form.TerminalState, link?: NonNullable<ClaudeSessions.AttachInput["ask"]>["link"]) {
   const forms: Form.CreateInput[] = []
-  const value: Pick<NativePermission.Bridge, "assert" | "forms"> = {
+  const value: NonNullable<ClaudeSessions.AttachInput["ask"]> = {
+    link,
     assert: () => Effect.void,
     forms: {
       ask: (form) =>
@@ -159,6 +162,130 @@ describe("Claude's questions in native mode", () => {
       expect(after.forms).toHaveLength(1)
       yield* test.registry.close()
       claude.check()
+    }),
+  )
+
+  it.effect("a recorded question's form links to the message holding Claude's call in its chat", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make(script().answered)
+      const lookups: Array<[string, string]> = []
+      const forms = ask({ status: "answered", answer: { q0: "Go", q1: ["tests", "README"] } }, (sessionID, callID) =>
+        Effect.sync(() => {
+          lookups.push([sessionID, callID])
+          return { messageID: "msg_asking", id: callID }
+        }),
+      )
+      const test = yield* TestSessions.start(claude, TestSessions.storage(), NATIVE, undefined, forms.value)
+      const parts = yield* TestSessions.reply(test.model, TestSessions.prompt("Ask me which language to use."))
+      const callID = (question(parts).call as { toolCallId: string }).toolCallId
+      expect(lookups).toEqual([["session-a", callID]])
+      // The form keeps its kind, source and call, and gains OpenCode's link, as OpenCode's own question tool attaches.
+      expect(forms.forms[0]!.metadata).toEqual({
+        kind: "question",
+        source: "claude-agent",
+        toolUseID: callID,
+        tool: { messageID: "msg_asking", id: callID },
+      })
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+})
+
+describe("native questions carry their tool link", () => {
+  const QUESTIONS = [{ question: "Which colour?", header: "Colour", options: [{ label: "Red" }, { label: "Blue" }] }]
+  const options = (agentID?: string) => ({
+    signal: new AbortController().signal,
+    toolUseID: "toolu_colour",
+    requestId: "r",
+    ...(agentID && { agentID }),
+  })
+  // A bridge whose form records what it was asked, with `link` as its lookup
+  function bridge(link?: NativePermission.Bridge["link"]) {
+    const forms: Form.CreateInput[] = []
+    const value: NativePermission.Bridge = {
+      sessionID: "ses_native",
+      directory: "/tmp/project",
+      link,
+      assert: () => Effect.void,
+      forms: {
+        ask: (form) =>
+          Effect.sync(() => {
+            forms.push(form)
+            return { status: "answered", answer: { q0: "Blue" } } as Form.TerminalState
+          }),
+      },
+      run: (effect, signal) => Effect.runPromise(effect, { signal }),
+    }
+    return { forms, value }
+  }
+  const counting = (found?: CallLink.Link) => {
+    const calls: string[] = []
+    return {
+      calls,
+      link: (callID: string) =>
+        Effect.sync(() => {
+          calls.push(callID)
+          return found
+        }),
+    }
+  }
+
+  it.effect("a top-level question links its form; one with no part asks without a link", () =>
+    Effect.gen(function* () {
+      const found = counting({ messageID: "msg_q", id: "toolu_colour" })
+      const linked = bridge(found.link)
+      expect((yield* NativeQuestion.ask(linked.value, { questions: QUESTIONS }, options())).behavior).toBe("allow")
+      expect(found.calls).toEqual(["toolu_colour"])
+      expect(linked.forms[0]!.metadata).toEqual({
+        kind: "question",
+        source: "claude-agent",
+        toolUseID: "toolu_colour",
+        tool: { messageID: "msg_q", id: "toolu_colour" },
+      })
+
+      const unlinked = bridge(counting().link)
+      yield* NativeQuestion.ask(unlinked.value, { questions: QUESTIONS }, options())
+      expect(unlinked.forms[0]!.metadata).toEqual({
+        kind: "question",
+        source: "claude-agent",
+        toolUseID: "toolu_colour",
+      })
+    }),
+  )
+
+  it.effect("a subagent's question does no lookup and carries no link", () =>
+    Effect.gen(function* () {
+      const found = counting({ messageID: "msg_q", id: "toolu_colour" })
+      const subagent = bridge(found.link)
+      yield* NativeQuestion.ask(subagent.value, { questions: QUESTIONS }, options("agent_1"))
+      expect(found.calls).toEqual([])
+      expect(subagent.forms[0]!.metadata).toEqual({
+        kind: "question",
+        source: "claude-agent",
+        toolUseID: "toolu_colour",
+      })
+    }),
+  )
+
+  it.effect("a database failure in the lookup leaves the question asking without a link", () =>
+    Effect.gen(function* () {
+      const broken = {
+        select: () => {
+          throw new Error("disk I/O error")
+        },
+      } as never
+      const failing = bridge((callID) => CallLink.locate(broken, "ses_native", callID))
+      const result = yield* NativeQuestion.ask(failing.value, { questions: QUESTIONS }, options())
+      expect(result).toEqual({
+        behavior: "allow",
+        updatedInput: { questions: QUESTIONS, answers: { "Which colour?": "Blue" } },
+      })
+      expect(failing.forms[0]!.metadata).toEqual({
+        kind: "question",
+        source: "claude-agent",
+        toolUseID: "toolu_colour",
+      })
     }),
   )
 })
