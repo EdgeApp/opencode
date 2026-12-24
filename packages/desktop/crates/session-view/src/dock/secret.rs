@@ -183,6 +183,15 @@ pub(super) fn has_asking_ops(s: &dyn ops::DockOps) -> bool {
     found
 }
 
+/// The secret face's key prefix in the current dock scope, so the sidebar popover's copy of a
+/// form keys (and takes focus and keystrokes) apart from the chat dock's.
+pub(super) fn dock_prefix() -> &'static str {
+    match crate::dock::scope() {
+        crate::dock::DockScope::Chat => "secret-dock",
+        crate::dock::DockScope::Peek => "pk-secret-dock",
+    }
+}
+
 #[inline(never)]
 pub(super) fn focus_on_morph_ops(s: &mut dyn ops::DockOps, tx: &mut Tx) {
     let mut found = None;
@@ -191,7 +200,7 @@ pub(super) fn focus_on_morph_ops(s: &mut dyn ops::DockOps, tx: &mut Tx) {
         return;
     };
     s.dock_mut().secret.draft_mut(&form_id, default_scope).edit.focused = true;
-    tx.focus_when_shown(format!("secret-dock-input-{form_id}"), tx.focus_visible());
+    tx.focus_when_shown(format!("{}-input-{form_id}", dock_prefix()), tx.focus_visible());
 }
 
 #[inline]
@@ -528,8 +537,11 @@ fn face_impl<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let (header, input_row) = render_secret_form_parts::<S>(
         p,
         SecretFormSpec {
-            prefix: "secret-dock",
-            row_key: "secret-dock-input-row",
+            prefix: dock_prefix(),
+            row_key: match crate::dock::scope() {
+                crate::dock::DockScope::Chat => "secret-dock-input-row",
+                crate::dock::DockScope::Peek => "pk-secret-dock-input-row",
+            },
             fixed_row_h: false,
             req: &req,
             draft,
@@ -585,11 +597,11 @@ fn secret_dock_frame(
     error: Option<&str>,
     (fade, framed): (rune::Transition, bool),
 ) -> El {
-    let mut body = col().key("secret-dock-body").w_full().px(14.0).py(12.0).gap(8.0).child(header).child(input_row);
+    let mut body = col().key(crate::dock::scoped_key("secret-dock-body").into_owned()).w_full().px(14.0).py(12.0).gap(8.0).child(header).child(input_row);
     if let Some(msg) = error {
-        body = body.child(text(msg.to_owned()).key("secret-dock-error").role("alert").font(ERROR).color(p.danger).wrap());
+        body = body.child(text(msg.to_owned()).key(crate::dock::scoped_key("secret-dock-error").into_owned()).role("alert").font(ERROR).color(p.danger).wrap());
     }
-    let frame = with_prefixed_key("secret-dock-", form_id, |k| col().key(k)).role("region").label(name).w_full();
+    let frame = with_stack_key_parts(&[dock_prefix(), "-", form_id], |k| col().key(k)).role("region").label(name).w_full();
     // A popover that is itself the card draws the face bare (`DockChrome::framed`).
     let frame = if framed {
         frame.radius(crate::composer::RADIUS)
