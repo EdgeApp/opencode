@@ -1409,7 +1409,8 @@ describe("ClaudeAgentPlugin native links", () => {
 
   const newSession = Effect.gen(function* () {
     const location = yield* Location.Service
-    return yield* (yield* Session.Service).create({ location: { directory: location.directory } })
+    const sessions = yield* Session.Service
+    return yield* sessions.create({ location: { directory: location.directory } })
   })
 
   linked.live("a native question asks a form linked to the message holding Claude's call in the database", () =>

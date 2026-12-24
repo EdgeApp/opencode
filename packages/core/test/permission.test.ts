@@ -982,7 +982,8 @@ describe("Permission", () => {
       const service = yield* Permission.Service
       // Each call evaluates at most once, so locate adds no second pass of the evaluate hooks. A deny rule settles first.
       let evaluated = 0
-      yield* (yield* PluginHooks.Service).register("permission", "evaluate", () =>
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("permission", "evaluate", () =>
         Effect.sync(() => {
           evaluated++
         }),
