@@ -124,7 +124,10 @@ pub(crate) struct Peek {
     /// A move between rows has drawn its first frame at the old row, so the glide can start.
     slide_drawn: Cell<bool>,
     /// A footer press's page change, and when it's due (`close_then`).
-    then: std::cell::RefCell<Option<(f64, Then)>>,
+    then: std::cell::RefCell<Option<(f64, Option<String>, Then)>>,
+    /// The sessions on a parked server whose requests this popover has asked for, so each is
+    /// read once per open rather than checked out on every frame.
+    asked: std::cell::RefCell<Vec<String>>,
 }
 
 /// What Jump and Open chat do once the popover has left: opening a session settles the window
@@ -210,8 +213,9 @@ pub(crate) fn close_then(s: &mut App, then: Then, tx: &mut Tx) {
         return run_then(s, then, tx);
     }
     let due = tx.clock() + f64::from(secs);
+    let from = s.active_session_id().map(str::to_owned);
     if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
-        *p.then.borrow_mut() = Some((due, then));
+        *p.then.borrow_mut() = Some((due, from, then));
     }
     tx.wake_at_key(THEN_WAKE, due);
 }
@@ -226,17 +230,22 @@ fn run_then(s: &mut App, then: Then, tx: &mut Tx) {
     }
 }
 
-/// A footer press's page change, once due.
+/// A footer press's page change, once due. One the user overtook while the popover left (another
+/// session opened, or a popover opened again) is dropped, so it never undoes their pick.
 fn poll_then(s: &mut App, tx: &mut Tx) -> bool {
     let Some(p) = s.kernel.slots.try_untracked(&PEEK) else { return false };
-    let due = p.then.borrow().as_ref().map(|(at, _)| *at);
+    let due = p.then.borrow().as_ref().map(|(at, from, _)| (*at, from.as_deref() != s.active_session_id()));
     match due {
-        Some(at) if tx.clock() >= at => {
-            let Some((_, then)) = p.then.borrow_mut().take() else { return false };
+        Some((_, true)) => {
+            p.then.borrow_mut().take();
+            false
+        }
+        Some((at, false)) if tx.clock() >= at => {
+            let Some((_, _, then)) = p.then.borrow_mut().take() else { return false };
             run_then(s, then, tx);
             true
         }
-        Some(at) => {
+        Some((at, false)) => {
             tx.wake_at_key(THEN_WAKE, at);
             false
         }
@@ -283,6 +292,15 @@ fn apply(s: &mut App, fx: Effects, before: Option<PeekRow>, next: Option<Shown>,
         if next.is_none() {
             s.kernel.slots.get_mut(&PEEK_DOCK).clear_rendered();
         }
+        if let Some(p) = s.kernel.slots.try_untracked(&PEEK) {
+            // A popover opening again overtakes a footer press still waiting on the last one's exit.
+            if next.is_some() {
+                p.then.borrow_mut().take();
+            }
+            if next.as_ref().map(|n| &n.row) != s.kernel.slots.untracked(&PEEK_OPEN).as_ref().map(|o| &o.row) {
+                p.asked.borrow_mut().clear();
+            }
+        }
         *s.kernel.slots.get_mut(&PEEK_OPEN) = next.clone();
     }
     match fx.focus {
@@ -315,11 +333,17 @@ pub(super) fn poll(s: &mut App, tx: &mut Tx) -> bool {
     if poll_then(s, tx) {
         return true;
     }
-    let timing = s
-        .kernel
-        .slots
-        .try_untracked(&PEEK)
-        .is_some_and(|p| matches!(p.machine.state, State::Waiting { .. } | State::Leaving { .. }));
+    let (timing, due) = s.kernel.slots.try_untracked(&PEEK).map_or((false, None), |p| match &p.machine.state {
+        State::Waiting { uid, since } => (true, (tx.clock() >= since + machine::OPEN_DELAY).then(|| uid.clone())),
+        State::Leaving { .. } => (true, None),
+        _ => (false, None),
+    });
+    // A row answered elsewhere while the hover rested on it doesn't open an empty popover.
+    if let Some(uid) = due
+        && host::waiting(s, &uid) == (false, Vec::new())
+    {
+        return send(s, Event::Settled { uid: &uid }, tx);
+    }
     let mut changed = timing && send(s, Event::Tick, tx);
     let Some(row) = shown(s).map(|o| o.row.clone()) else { return changed };
     // Once a move between rows has drawn the surface at the old row, it eases across.
@@ -338,11 +362,24 @@ pub(super) fn poll(s: &mut App, tx: &mut Tx) -> bool {
     if !bodies && missing.is_empty() {
         return send(s, Event::Settled { uid: &row }, tx) || changed;
     }
-    for session in missing {
-        if host::is_active(s, &row.server) {
-            s.read_requests(&session);
-        } else {
-            let _ = crate::servers::runtime::with_server(s, &row.server, |s| s.read_requests(&session));
+    if host::is_active(s, &row.server) {
+        for session in &missing {
+            s.read_requests(session);
+        }
+    } else {
+        // A parked server is checked out once, and only for sessions this open hasn't asked for.
+        let ask: Vec<String> = s.kernel.slots.try_untracked(&PEEK).map_or_else(Vec::new, |p| {
+            let mut asked = p.asked.borrow_mut();
+            let ask: Vec<String> = missing.into_iter().filter(|m| !asked.contains(m)).collect();
+            asked.extend(ask.iter().cloned());
+            ask
+        });
+        if !ask.is_empty() {
+            let _ = crate::servers::runtime::with_server_no_snap(s, &row.server, |s| {
+                for session in &ask {
+                    s.read_requests(session);
+                }
+            });
         }
     }
     changed |= with_scope(DockScope::Peek, || session_view::dock::permission::sync(s));
