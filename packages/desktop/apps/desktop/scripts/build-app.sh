@@ -82,7 +82,8 @@ case "${OPENCODE_RUNE_CLI_FROM_SOURCE:-}" in
   1)
     # Read before the version stamp below edits apps/desktop/Cargo.toml.
     cli_commit=$(git -C "$ROOT" rev-parse --short=10 HEAD)
-    cli_dirty=$(git -C "$ROOT/.." status --porcelain --untracked-files=no -- . ':!desktop' | head -1)
+    # sed reads all of git's output, so a long list can't end git on SIGPIPE under pipefail.
+    cli_dirty=$(git -C "$ROOT/.." status --porcelain --untracked-files=no -- . ':!desktop' | sed -n 1p)
     CLI_SOURCE_VERSION=${OPENCODE_CLI_VERSION:-$OPENCODE_RUNE_VERSION+$cli_commit${cli_dirty:+.dirty}}
     command -v bun >/dev/null 2>&1 || { echo "OPENCODE_RUNE_CLI_FROM_SOURCE=1 needs bun on PATH" >&2; exit 1; }
     echo "cli: built from source at $cli_commit as $CLI_SOURCE_VERSION" >&2
@@ -740,18 +741,25 @@ if [ "${OPENCODE_RUNE_BUNDLE_CLI:-1}" != "0" ]; then
   if [ -n "$CLI_SOURCE_VERSION" ]; then
     # packages/cli/script/build.ts for this one target; fetch-cli.mjs then stages it as it stages npm's.
     cli_build=$(mktemp -d "${TMPDIR:-/tmp}/opencode-cli-src.XXXXXX")
+    trap 'rm -rf "$cli_build"' EXIT
     cli_web=()
+    # Absolute, since build.ts runs from packages/cli; the web UI goes in only when every asset
+    # build.ts embeds is there (packages/cli/script/app-assets.ts REQUIRED_WEB_ASSETS).
     web_dir=${OPENCODE_WEB_DIR:-$ROOT/target/web}
-    [ -f "$web_dir/index.html" ] || cli_web=(--skip-web-ui)
+    case "$web_dir" in /*) ;; *) web_dir=$PWD/$web_dir ;; esac
+    for asset in index.html boot.js app.js app_bg.wasm; do
+      [ -f "$web_dir/$asset" ] || { cli_web=(--skip-web-ui); break; }
+    done
     case "$OPENCODE_RUNE_BUILD_CHANNEL" in stable) cli_channel=latest ;; beta) cli_channel=beta ;; *) cli_channel=dev ;; esac
-    (cd "$ROOT/../cli" && OPENCODE_VERSION="$CLI_SOURCE_VERSION" OPENCODE_CHANNEL="$cli_channel" \
+    (cd "$ROOT/../cli" && OPENCODE_WEB_DIR="$web_dir" OPENCODE_VERSION="$CLI_SOURCE_VERSION" OPENCODE_CHANNEL="$cli_channel" \
       OPENCODE_TARGET=$([ "$cli_target" = darwin-x64 ] && echo darwin-x64-baseline || echo darwin-arm64) \
       bun run script/build.ts --skip-install ${cli_web[@]+"${cli_web[@]}"} --outdir="$cli_build") >&2
-    cli_bin=$(find "$cli_build" -path '*/bin/opencode' -type f | head -1)
+    cli_bin=$(find "$cli_build" -path '*/bin/opencode' -type f | sed -n 1p)
     [ -n "$cli_bin" ] || { echo "the CLI build wrote no bin/opencode under $cli_build" >&2; exit 1; }
     OPENCODE_RUNE_CLI_BIN="$cli_bin" bash "$ROOT/scripts/guardrails/run-js.sh" "$ROOT/scripts/fetch-cli.mjs" \
       --target "$cli_target" --dest "$APP/Contents/Resources" --version "$CLI_SOURCE_VERSION"
     rm -rf "$cli_build"
+    trap - EXIT
   else
     bash "$ROOT/scripts/guardrails/run-js.sh" "$ROOT/scripts/fetch-cli.mjs" \
       --target "$cli_target" --dest "$APP/Contents/Resources" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
