@@ -226,7 +226,14 @@ impl HostGate {
 }
 
 fn eval_host_gate(decision: Decision) -> HostGate {
-    if !decision.allowed() || decision == Decision::OptedIn {
+    if !decision.allowed() {
+        return HostGate::Policy(decision);
+    }
+    // A build compiled without the updater stays without it, a harness's opt-in included.
+    if config::updater_compiled_off() {
+        return HostGate::EnvDisabled;
+    }
+    if decision == Decision::OptedIn {
         return HostGate::Policy(decision);
     }
     if config::env_autoupdate_disabled() {
