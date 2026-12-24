@@ -112,6 +112,11 @@ fn chrome_h(cx: &Cx<App>, row: &PeekRow) -> f32 {
 fn place(s: &App, surface: El, cx: &Cx<App>, shown: &Shown, spring: Spring) -> El {
     let anchor = &*shown.row.anchor;
     let Some(rect) = cx.window_layout(anchor) else {
+        // With no row to slide to (scrolled out, sidebar collapsed) the move has nothing to wait
+        // for: it counts as drawn, so the frame poll stops waking for it.
+        if shown.slide.as_ref().is_some_and(|sl| !sl.gliding) {
+            host::note_slide_drawn(s);
+        }
         return surface.anchored_fit(anchor, Side::Right, Align::Start, 6.0).anchored_round();
     };
     let dy = match &shown.slide {
