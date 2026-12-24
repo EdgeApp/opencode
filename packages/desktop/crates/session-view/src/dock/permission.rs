@@ -297,9 +297,9 @@ fn permission_card_frame(
 ) -> El {
     let queue_counter = (total > 1)
         .then(|| opencode_i18n::t!("rune.permission.queue", current = 1, total = total));
-    let heading = title.key("permission-title").shrink().min_w(0.0).wrap_anywhere();
+    let heading = title.key(scoped_key("permission-title").into_owned()).shrink().min_w(0.0).wrap_anywhere();
     let mut prompt = row()
-        .key("permission-prompt")
+        .key(scoped_key("permission-prompt").into_owned())
         .grow(1.0)
         .min_w(156.0)
         .gap(8.0)
@@ -353,7 +353,7 @@ fn permission_card_frame(
     let card = col()
         .key(scoped_key(PERMISSION_FOCUS).into_owned())
         .role("region")
-        .labelled_by("permission-title")
+        .labelled_by(scoped_key("permission-title").into_owned())
         .description(said)
         .focusable(true)
         .tab_index(-1)
